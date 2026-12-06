@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { lstatSync, rmSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -7,6 +7,12 @@ import { PLUGIN_ID, resolveDataDir } from '../lib/config.mjs';
 import { runDisposeAll } from '../sidecars/auto-compact/main.mjs';
 
 const DEFAULT_DISPOSE_TIMEOUT_MS = 5_000;
+const KNOWN_DATA_ENTRIES = new Set(['config.json', 'runtime.lock.json', 'auto-compact.log', 'auto-compact.log.1']);
+
+function isKnownDataEntry(name) {
+  if (KNOWN_DATA_ENTRIES.has(name)) return true;
+  return name.startsWith('.config.json.tmp.') || name.startsWith('.runtime.lock.json.');
+}
 
 export function getDefaultTargetDir(home = homedir()) {
   return join(home, '.gemini', 'config', 'plugins', PLUGIN_ID);
@@ -26,7 +32,7 @@ function isSameOrAncestor(candidateDir, childDir) {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-export function assertSafeRemovalPath(rawPath, { explicit = false, label = 'target directory', repoRoot } = {}) {
+export function assertSafeRemovalPath(rawPath, { explicit = false, kind = 'target', label = 'target directory', repoRoot } = {}) {
   if (typeof rawPath !== 'string' || !rawPath.trim()) {
     throw new Error(`Refusing to remove empty ${label}.`);
   }
@@ -42,6 +48,25 @@ export function assertSafeRemovalPath(rawPath, { explicit = false, label = 'targ
   if (resolved === resolvedHome || resolved === resolvedTmp) {
     throw new Error(`Refusing to remove home or temp root directory for ${label}: "${resolved}"`);
   }
+  const protectedDirs = [
+    join(resolvedHome, '.gemini'),
+    join(resolvedHome, '.gemini', 'config'),
+    join(resolvedHome, '.gemini', 'config', 'plugins'),
+    join(resolvedHome, '.gemini', 'antigravity'),
+    join(resolvedHome, '.gemini', 'antigravity', 'plugin_data'),
+  ];
+  if (protectedDirs.includes(resolved)) {
+    throw new Error(`Refusing to remove shared Antigravity directory for ${label}: "${resolved}"`);
+  }
+  const powertoolsDir = join(resolvedHome, '.gemini', 'config', 'plugins', 'agy-powertools');
+  const powertoolsDataDir = join(resolvedHome, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+  if (
+    isSameOrAncestor(powertoolsDir, resolved) ||
+    isSameOrAncestor(powertoolsDataDir, resolved) ||
+    resolved.split(sep).includes('agy-powertools')
+  ) {
+    throw new Error(`Refusing to remove agy-powertools directory for ${label}: "${resolved}"`);
+  }
   if (resolvedRepo && isSameOrAncestor(resolved, resolvedRepo)) {
     throw new Error(`Refusing to remove repository or its ancestor for ${label}: "${resolved}"`);
   }
@@ -50,30 +75,57 @@ export function assertSafeRemovalPath(rawPath, { explicit = false, label = 'targ
       `Refusing to remove ${label} "${resolved}": basename must be "${PLUGIN_ID}" unless explicitly specified.`,
     );
   }
+
+  const st = lstatOrNull(resolved);
+  if (st && st.isDirectory() && !st.isSymbolicLink()) {
+    const entries = readdirSync(resolved);
+    if (kind === 'target' && entries.length > 0) {
+      const manifestPath = join(resolved, 'plugin.json');
+      const mSt = lstatOrNull(manifestPath);
+      let manifestName = '';
+      if (mSt && mSt.isFile() && !mSt.isSymbolicLink()) {
+        try {
+          manifestName = String(JSON.parse(readFileSync(manifestPath, 'utf8'))?.name || '');
+        } catch {}
+      }
+      if (manifestName !== PLUGIN_ID) {
+        throw new Error(
+          `Refusing to remove ${label} "${resolved}": missing matching ${PLUGIN_ID} plugin.json ownership manifest.`,
+        );
+      }
+    } else if (kind === 'data' && basename(resolved) !== PLUGIN_ID && entries.some(e => !isKnownDataEntry(e))) {
+      throw new Error(
+        `Refusing to purge ${label} "${resolved}": directory contains unrecognized files.`,
+      );
+    }
+  }
   return resolved;
 }
 
 export async function bestEffortDisposeAll({
   timeoutMs = DEFAULT_DISPOSE_TIMEOUT_MS,
   env = process.env,
+  purgeBackups = false,
 } = {}) {
   if (typeof globalThis.fetch !== 'function' || typeof globalThis.WebSocket !== 'function') {
-    return { ok: false, disposed: 0, timedOut: false, reason: 'missing-fetch-or-websocket' };
+    return { ok: false, disposed: 0, failed: 0, timedOut: false, reason: 'missing-fetch-or-websocket' };
   }
 
   let timer = null;
   try {
     const disposePromise = Promise.resolve()
-      .then(() => runDisposeAll({ env: { ...env, NODE_USE_ENV_PROXY: '0' } }))
+      .then(() => runDisposeAll({ env, purgeBackups }))
       .then(res => ({
         ok: Boolean(res?.ok),
         disposed: Number.isFinite(res?.disposed) ? res.disposed : 0,
+        failed: Number.isFinite(res?.failed) ? res.failed : 0,
         timedOut: false,
         reason: String(res?.reason || ''),
       }))
       .catch(err => ({
         ok: false,
         disposed: 0,
+        failed: 0,
         timedOut: false,
         reason: String(err?.message || err),
       }));
@@ -114,6 +166,7 @@ export async function uninstallPlugin({
 } = {}) {
   const resolvedTarget = assertSafeRemovalPath(targetDir, {
     explicit: explicitTargetDir,
+    kind: 'target',
     label: 'plugin directory',
     repoRoot,
   });
@@ -121,15 +174,22 @@ export async function uninstallPlugin({
   const resolvedData = purgeData
     ? assertSafeRemovalPath(dataDir, {
       explicit: explicitDataDir,
+      kind: 'data',
       label: 'plugin data directory',
       repoRoot,
     })
     : resolve(dataDir);
 
-  // Best-effort unload of active renderer listeners before deleting files.
-  const disposeResult = await bestEffortDisposeAll({ timeoutMs: disposeTimeoutMs, env });
-
+  // Remove plugin files first so any running sidecar sees manifest removal and stops instead of re-injecting.
   const targetRemoved = removeExactPath(resolvedTarget);
+
+  // Best-effort unload of active renderer listeners (and browser draft backups if --purge-data).
+  const disposeResult = await bestEffortDisposeAll({
+    timeoutMs: disposeTimeoutMs,
+    env,
+    purgeBackups: purgeData,
+  });
+
   const dataRemoved = purgeData ? removeExactPath(resolvedData) : false;
 
   return {

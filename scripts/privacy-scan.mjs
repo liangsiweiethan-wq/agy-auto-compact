@@ -193,7 +193,7 @@ function validateManifest(repoRoot, findings) {
 function scanTextFile(filePath, relPosix, findings) {
   const buf = readFileSync(filePath);
   // Skip binary files containing NUL bytes.
-  if (buf.includes(0)) return;
+  if (buf.includes(0)) return false;
 
   const isRuntimeCode = relPosix.startsWith('lib/') || relPosix.startsWith('sidecars/');
   const lines = buf.toString('utf8').split(/\r?\n/);
@@ -236,6 +236,7 @@ function scanTextFile(filePath, relPosix, findings) {
       }
     }
   }
+  return true;
 }
 
 export function runPrivacyScan({
@@ -245,6 +246,7 @@ export function runPrivacyScan({
   const matchers = loadGitignoreMatchers(resolvedRoot);
   const findings = [];
   let scannedFiles = 0;
+  let skippedBinaryFiles = 0;
 
   validateManifest(resolvedRoot, findings);
 
@@ -267,16 +269,21 @@ export function runPrivacyScan({
         continue;
       }
 
+      const inRuntimeDir = relPosix === 'lib' || relPosix.startsWith('lib/') || relPosix === 'sidecars' || relPosix.startsWith('sidecars/');
+
       if (st.isDirectory()) {
-        if (isIgnoredEntry(name, true, matchers)) continue;
+        if (ALWAYS_SKIP_DIRS.has(name) || (!inRuntimeDir && isIgnoredEntry(name, true, matchers))) continue;
         walk(fullPath);
         continue;
       }
 
       if (st.isFile()) {
-        if (isIgnoredEntry(name, false, matchers)) continue;
-        scannedFiles += 1;
-        scanTextFile(fullPath, relPosix, findings);
+        if (!inRuntimeDir && isIgnoredEntry(name, false, matchers)) continue;
+        if (scanTextFile(fullPath, relPosix, findings)) {
+          scannedFiles += 1;
+        } else {
+          skippedBinaryFiles += 1;
+        }
       }
     }
   }
@@ -286,6 +293,7 @@ export function runPrivacyScan({
   return {
     status: findings.length === 0 ? 'PASS' : 'FAIL',
     scannedFiles,
+    skippedBinaryFiles,
     findingCount: findings.length,
     findings,
   };

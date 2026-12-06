@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -9,6 +11,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -17,18 +20,25 @@ import vm from 'node:vm';
 
 import {
   DEFAULT_CONFIG,
+  FOCUS_PRESET_PROMPTS,
+  FOCUS_PROMPT_MAX_LEN,
+  VALID_FOCUS_PRESETS,
   evaluateCompactionResult,
   evaluateTrigger,
   hasUsageDroppedBelowHysteresis,
   loadConfigSafe,
   normalizeConfig,
+  resolveEffectiveFocusPrompt,
   sanitizeFocusPrompt,
   writeConfigAtomic,
 } from '../lib/config.mjs';
 import { acquireSingleInstanceLock } from '../lib/lock.mjs';
-import { isHubTarget, validateCdpWsUrl } from '../lib/cdp-client.mjs';
-import { buildRendererScript } from '../lib/renderer-script.mjs';
-import { createSidecarController, runProbe } from '../sidecars/auto-compact/main.mjs';
+import { connectCdp, isHubTarget, validateCdpWsUrl } from '../lib/cdp-client.mjs';
+import { buildRendererScript, buildUnifiedProbeExpression, matchesModelTriggerLabel, readDomContextUsage } from '../lib/renderer-script.mjs';
+import { computeEngineHash, createSidecarController, runDisposeAll, runProbe } from '../sidecars/auto-compact/main.mjs';
+import { installPlugin } from '../scripts/install.mjs';
+import { assertSafeRemovalPath, uninstallPlugin } from '../scripts/uninstall.mjs';
+import { runPrivacyScan } from '../scripts/privacy-scan.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -108,6 +118,10 @@ describe('1. Config & Decision Logic (lib/config.mjs)', () => {
     const cooledDown = evaluateTrigger(high, cfg, { lastAttemptAt: baseNow - 120_001 }, baseNow);
     assert.equal(cooledDown.trigger, true);
     assert.equal(cooledDown.reason, 'both');
+
+    const pendingEst = evaluateTrigger({ ...high, compactedPending: true }, cfg, null, baseNow);
+    assert.equal(pendingEst.trigger, false);
+    assert.equal(pendingEst.reason, 'pending-estimate');
   });
 
   it('hasUsageDroppedBelowHysteresis unlocks only when below both hysteresis bounds', () => {
@@ -131,14 +145,50 @@ describe('1. Config & Decision Logic (lib/config.mjs)', () => {
     assert.equal(clean.status, 'dropped');
     assert.equal(clean.reason, 'below-threshold');
 
-    const pending = evaluateCompactionResult(
+    const cleanPendingBelow = evaluateCompactionResult(
       { usedPercent: 75, usedTokens: 350_000 },
-      { usedPercent: 18, usedTokens: 90_000, compactedPending: true },
+      { usedPercent: 18, usedTokens: 90_000, compactedPending: true, source: 'post-compact-estimate' },
       cfg,
       true,
     );
-    assert.equal(pending.status, 'uncertain');
-    assert.equal(pending.reason, 'pending-estimate');
+    assert.equal(cleanPendingBelow.status, 'dropped');
+    assert.equal(cleanPendingBelow.reason, 'post-compact-estimate');
+
+    const quietBusyPendingBelow = evaluateCompactionResult(
+      { usedPercent: 62, usedTokens: 305_000 },
+      { usedPercent: 59, usedTokens: 295_000, compactedPending: true },
+      cfg,
+      true,
+    );
+    assert.equal(quietBusyPendingBelow.status, 'dropped');
+    assert.equal(quietBusyPendingBelow.reason, 'post-compact-estimate');
+
+    const pendingNoBusySigGain = evaluateCompactionResult(
+      { usedPercent: 75, usedTokens: 350_000 },
+      { usedPercent: 18, usedTokens: 90_000, compactedPending: true },
+      cfg,
+      false,
+    );
+    assert.equal(pendingNoBusySigGain.status, 'dropped');
+    assert.equal(pendingNoBusySigGain.reason, 'post-compact-estimate');
+
+    const pendingStillHigh = evaluateCompactionResult(
+      { usedPercent: 75, usedTokens: 350_000 },
+      { usedPercent: 65, usedTokens: 320_000, compactedPending: true },
+      cfg,
+      true,
+    );
+    assert.equal(pendingStillHigh.status, 'uncertain');
+    assert.equal(pendingStillHigh.reason, 'pending-estimate');
+
+    const pendingTinyNoBusy = evaluateCompactionResult(
+      { usedPercent: 62, usedTokens: 305_000 },
+      { usedPercent: 59, usedTokens: 295_000, compactedPending: true },
+      cfg,
+      false,
+    );
+    assert.equal(pendingTinyNoBusy.status, 'uncertain');
+    assert.equal(pendingTinyNoBusy.reason, 'pending-estimate');
 
     const missingToken = evaluateCompactionResult(
       { usedPercent: 35, usedTokens: 350_000 },
@@ -185,6 +235,16 @@ describe('1. Config & Decision Logic (lib/config.mjs)', () => {
       true,
     );
     assert.equal(lowGain.status, 'low-gain');
+
+    // Observed busy + zero drop even below threshold -> uncertain (no-usage-drop)
+    const noDrop = evaluateCompactionResult(
+      { usedPercent: 55, usedTokens: 200_000 },
+      { usedPercent: 55, usedTokens: 200_000 },
+      cfg,
+      true,
+    );
+    assert.equal(noDrop.status, 'uncertain');
+    assert.equal(noDrop.reason, 'no-usage-drop');
   });
 
   it('loadConfigSafe fails closed on malformed JSON, writeConfigAtomic round-trips, sanitizeFocusPrompt cleans & caps', (t) => {
@@ -234,11 +294,37 @@ describe('1. Config & Decision Logic (lib/config.mjs)', () => {
     // Ensure no leftover tmp files
     assert.deepEqual(readdirSync(dir), ['config.json']);
 
-    // sanitizeFocusPrompt strips control chars, collapses whitespace, caps to 300
+    // sanitizeFocusPrompt strips control chars, collapses whitespace, caps to 500
     assert.equal(sanitizeFocusPrompt('a\x00b\x07c\x1fd\x7fe\n\tf'), 'a b c d e f');
-    const longInput = 'x'.repeat(450);
-    assert.equal(sanitizeFocusPrompt(longInput).length, 300);
+    const longInput = 'x'.repeat(650);
+    assert.equal(sanitizeFocusPrompt(longInput).length, FOCUS_PROMPT_MAX_LEN);
+    assert.equal(FOCUS_PROMPT_MAX_LEN, 500);
     assert.equal(sanitizeFocusPrompt(null), '');
+
+    // focusPreset built-in presets, legacy inference, and strict validation
+    assert.deepEqual(VALID_FOCUS_PRESETS, ['none', 'coding', 'research', 'writing', 'custom']);
+    assert.equal(resolveEffectiveFocusPrompt({ focusPreset: 'none', focusPrompt: 'ignored' }), '');
+    assert.equal(resolveEffectiveFocusPrompt({ focusPreset: 'coding' }), FOCUS_PRESET_PROMPTS.coding);
+    assert.equal(resolveEffectiveFocusPrompt({ focusPreset: 'research' }), FOCUS_PRESET_PROMPTS.research);
+    assert.equal(resolveEffectiveFocusPrompt({ focusPreset: 'writing' }), FOCUS_PRESET_PROMPTS.writing);
+    assert.equal(resolveEffectiveFocusPrompt({ focusPreset: 'custom', focusPrompt: 'keep API types' }), 'keep API types');
+    assert.equal(resolveEffectiveFocusPrompt({ focusPreset: 'coding' }, 'temporary override'), 'temporary override');
+    assert.equal(normalizeConfig({ focusPrompt: 'legacy prompt' }).focusPreset, 'custom');
+    assert.equal(normalizeConfig({ mode: 'bogus', autoResend: 'false' }).mode, 'off');
+    assert.equal(normalizeConfig({ mode: 'bogus', autoResend: 'false' }).autoResend, false);
+
+    // Invalid explicit config keys fail closed without leaking excerpts in error
+    writeFileSync(join(dir, 'config.json'), '{"mode":"invalid-secret-text","autoResend":"false"}', 'utf8');
+    const badMode = loadConfigSafe(dir, null);
+    assert.equal(badMode.ok, false);
+    assert.equal(badMode.config.mode, 'off');
+    assert.equal(badMode.error.includes('invalid-secret-text'), false);
+
+    writeFileSync(join(dir, 'config.json'), '{"focusPreset":"bogus"}', 'utf8');
+    const badPreset = loadConfigSafe(dir, null);
+    assert.equal(badPreset.ok, false);
+    assert.equal(badPreset.config.mode, 'off');
+    assert.equal(badPreset.error, 'INVALID_CONFIG_FOCUS_PRESET');
   });
 });
 
@@ -362,6 +448,64 @@ describe('2. Single-Instance Lock (lib/lock.mjs)', () => {
     recoveredExpired.release();
     assert.equal(existsSync(recoveredExpired.lockPath), false);
   });
+
+  it('tracks lock.lost when another owner takes over after stale expiry', (t) => {
+    const dir = makeTempDir('auto-compact-lock-lost-');
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    let clock = 1_700_000_000_000;
+    const ownerA = acquireSingleInstanceLock(dir, { pid: 70001, now: () => clock, isPidAlive: () => true });
+    assert.equal(ownerA.acquired, true);
+    assert.equal(ownerA.lost, false);
+
+    clock += 30_000;
+    const ownerB = acquireSingleInstanceLock(dir, { pid: 70002, now: () => clock, isPidAlive: () => true, staleMs: 20_000 });
+    assert.equal(ownerB.acquired, true);
+
+    assert.equal(ownerA.touch(), false);
+    assert.equal(ownerA.lost, true);
+    assert.equal(ownerB.touch(), true);
+    ownerA.release();
+    assert.equal(existsSync(ownerB.lockPath), true);
+    ownerB.release();
+  });
+
+  it('guards touch() and release() behind guardDir without clobbering recovered token', (t) => {
+    const dir = makeTempDir('auto-compact-lock-guard-');
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    let clock = 1_700_000_000_000;
+    const ownerA = acquireSingleInstanceLock(dir, {
+      pid: 71001,
+      now: () => clock,
+      isPidAlive: () => true,
+      guardStaleMs: 60_000,
+    });
+    assert.equal(ownerA.acquired, true);
+
+    // While guardDir is actively held by another process, touch() returns false without setting lost=true
+    const guardDir = join(dir, '.runtime.lock.json.acquire.lock');
+    mkdirSync(guardDir, { mode: 0o700 });
+    assert.equal(ownerA.touch(), false);
+    assert.equal(ownerA.lost, false);
+    rmSync(guardDir, { recursive: true, force: true });
+
+    // Once stale lock is taken over by ownerB, ownerA.touch() detects token mismatch, sets lost=true, and preserves ownerB
+    clock += 30_000;
+    const ownerB = acquireSingleInstanceLock(dir, {
+      pid: 71002,
+      now: () => clock,
+      isPidAlive: () => true,
+      staleMs: 20_000,
+    });
+    assert.equal(ownerB.acquired, true);
+    assert.equal(ownerA.touch(), false);
+    assert.equal(ownerA.lost, true);
+    ownerA.release();
+    const rec = JSON.parse(readFileSync(ownerB.lockPath, 'utf8'));
+    assert.equal(rec.token, ownerB.token);
+    ownerB.release();
+  });
 });
 
 // ============================================================================
@@ -405,11 +549,29 @@ describe('3. CDP Validation & Sidecar Controller', () => {
     assert.equal(isHubTarget({ type: 'page', url: 'https://example.com/c/conv-1', webSocketDebuggerUrl: ws }), false);
     assert.equal(isHubTarget({ type: 'page', url: 'chrome://settings', webSocketDebuggerUrl: ws }), false);
     assert.equal(isHubTarget({ type: 'page', url: 'http://127.0.0.1:3000/c/conv-1' }), false);
+    assert.equal(isHubTarget({ type: 'page', url: 'http://localhost:3000/admin', webSocketDebuggerUrl: ws }), false);
   });
 
-  it('createSidecarController manages attach, route changes, transient errors, config updates, malformed config, and stop cleanly', async (t) => {
+  it('connectCdp rejects missing or invalid expectedPort before connecting', async () => {
+    await assert.rejects(
+      () => connectCdp('ws://127.0.0.1:9222/devtools/page/1', { WebSocketImpl: class {} }),
+      /Refused untrusted CDP WebSocket URL/,
+    );
+    await assert.rejects(
+      () => connectCdp('ws://127.0.0.1:9222/devtools/page/1', { expectedPort: 0, WebSocketImpl: class {} }),
+      /Refused untrusted CDP WebSocket URL/,
+    );
+  });
+
+  it('createSidecarController manages attach, context trust, route changes, transient errors, config updates, malformed config, uninstall stop, and stop cleanly', async (t) => {
     const dir = makeTempDir('auto-compact-sidecar-');
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const manifestDir = makeTempDir('auto-compact-manifest-');
+    const manifestPath = join(manifestDir, 'plugin.json');
+    writeFileSync(manifestPath, '{"name":"agy-powertools-mods-auto-compact"}\n', 'utf8');
+    t.after(() => {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(manifestDir, { recursive: true, force: true });
+    });
 
     // Seed initial config with mode='confirm' so we can detect any spurious flip to 'auto'
     writeConfigAtomic(dir, { mode: 'confirm', percentThreshold: 65, tokenThreshold: 250_000 });
@@ -422,7 +584,14 @@ describe('3. CDP Validation & Sidecar Controller', () => {
       url: 'http://127.0.0.1:3000/c/aaa',
       webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/target-1`,
     };
-    let fetchBehavior = () => ({ ok: true, targets: [currentTarget], error: '' });
+    const devServerTarget = {
+      id: 'target-dev',
+      type: 'page',
+      title: 'Local Admin App',
+      url: 'http://localhost:3000/',
+      webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/target-dev`,
+    };
+    let fetchBehavior = () => ({ ok: true, targets: [currentTarget, devServerTarget], error: '' });
 
     let nextDocId = 1;
     const mockClients = [];
@@ -432,6 +601,7 @@ describe('3. CDP Validation & Sidecar Controller', () => {
     const controller = createSidecarController({
       dataDir: dir,
       pollMs: 60_000,
+      installManifestPath: manifestPath,
       readPort: () => port,
       verifyBrowser: async () => ({ ok: true, browser: 'Chrome/130' }),
       fetchTargets: async () => fetchBehavior(),
@@ -447,6 +617,8 @@ describe('3. CDP Validation & Sidecar Controller', () => {
         const activeNewDocIds = new Set();
         let injectedHash = null;
         let closed = false;
+        const isDevServer = wsUrl.endsWith('/target-dev');
+        const frameId = isDevServer ? 'frame-dev' : 'frame-hub';
 
         const client = {
           wsUrl,
@@ -456,6 +628,20 @@ describe('3. CDP Validation & Sidecar Controller', () => {
           get closed() { return closed; },
           async send(method, params = {}) {
             calls.push({ method, params });
+            if (method === 'Page.getFrameTree') {
+              return { frameTree: { frame: { id: frameId, url: isDevServer ? 'http://localhost:3000/' : currentTarget.url } } };
+            }
+            if (method === 'Page.enable') return {};
+            if (method === 'Runtime.enable') {
+              opts?.onEvent?.('Runtime.executionContextCreated', {
+                context: {
+                  id: 1,
+                  origin: isDevServer ? 'http://localhost:3000' : 'http://127.0.0.1:3000',
+                  auxData: { isDefault: true, type: 'default', frameId },
+                },
+              });
+              return {};
+            }
             if (method === 'Runtime.addBinding') return {};
             if (method === 'Page.addScriptToEvaluateOnNewDocument') {
               const id = `doc-script-${nextDocId++}`;
@@ -476,9 +662,15 @@ describe('3. CDP Validation & Sidecar Controller', () => {
               if (expr.includes('globalThis.__ptModAutoCompact?.setConfig?.(')) {
                 return { result: { value: true } };
               }
+              if (expr.includes('globalThis.__ptModAutoCompact?.onBridgeSaveResult?.(')) {
+                return { result: { value: undefined } };
+              }
               if (expr.includes('globalThis.__ptModAutoCompact?.dispose?.(')) {
                 injectedHash = null;
-                return { result: { value: true } };
+                return { result: { value: { ok: true } } };
+              }
+              if (expr.includes('.surface-composer-card') && !expr.includes('globalThis.__ptModAutoCompact =')) {
+                return { result: { value: !isDevServer } };
               }
               // Full script injection
               const m = expr.match(/"buildHash":"([^"]+)"/);
@@ -500,13 +692,19 @@ describe('3. CDP Validation & Sidecar Controller', () => {
 
     assert.equal(controller.acquired, true);
 
-    // 1) Initial attach
+    // 1) Initial attach: Hub attaches, non-Hub localhost dev server is REJECTED before addBinding/addScript!
     await controller.tick();
     assert.equal(controller.clientCount, 1);
-    assert.equal(mockClients.length, 1);
+    const hubClient = mockClients.find(c => c.wsUrl.endsWith('/target-1'));
+    const devClient = mockClients.find(c => c.wsUrl.endsWith('/target-dev'));
+    assert.ok(hubClient);
+    assert.ok(devClient);
+    assert.equal(devClient.closed, true);
+    assert.equal(devClient.calls.filter(c => c.method === 'Runtime.addBinding').length, 0);
+    assert.equal(devClient.calls.filter(c => c.method === 'Page.addScriptToEvaluateOnNewDocument').length, 0);
     assert.ok(lockTouches >= 1);
 
-    const client = mockClients[0];
+    const client = hubClient;
     const addBindings = client.calls.filter(c => c.method === 'Runtime.addBinding');
     const addNewDocs = client.calls.filter(c => c.method === 'Page.addScriptToEvaluateOnNewDocument');
     const fullInjects = client.calls.filter(
@@ -521,9 +719,9 @@ describe('3. CDP Validation & Sidecar Controller', () => {
     // 2) Route URL change (/c/aaa -> /c/bbb, same target.id) MUST NOT re-inject or dispose!
     const callCountBeforeNav = client.calls.length;
     currentTarget = { ...currentTarget, url: 'http://127.0.0.1:3000/c/bbb' };
+    fetchBehavior = () => ({ ok: true, targets: [currentTarget], error: '' });
     await controller.tick();
     assert.equal(controller.clientCount, 1);
-    assert.equal(mockClients.length, 1);
     const navCalls = client.calls.slice(callCountBeforeNav);
     assert.equal(navCalls.filter(c => c.method === 'Page.addScriptToEvaluateOnNewDocument').length, 0);
     assert.equal(
@@ -535,28 +733,33 @@ describe('3. CDP Validation & Sidecar Controller', () => {
       0,
     );
 
-    // 3) Transient fetchTargets error ({ ok: false }) MUST preserve existing client connection!
+    // 3) Transient fetchTargets error ({ ok: false }) MUST preserve existing client connection,
+    //    AND config change observed during failed poll reconciles on next healthy poll!
+    const cfgPath = join(dir, 'config.json');
+    const prevMtime0 = statSync(cfgPath).mtimeMs;
+    writeConfigAtomic(dir, { mode: 'confirm', percentThreshold: 57, tokenThreshold: 225_000 });
+    utimesSync(cfgPath, new Date(prevMtime0 + 1500), new Date(prevMtime0 + 1500));
     fetchBehavior = () => ({ ok: false, targets: [], error: 'ECONNRESET' });
     await controller.tick();
     assert.equal(controller.clientCount, 1);
     assert.equal(client.closed, false);
 
-    // Restore healthy target listing
+    // Restore healthy target listing -> must reconcile the pending 57% update!
     fetchBehavior = () => ({ ok: true, targets: [currentTarget], error: '' });
+    await controller.tick();
+    assert.ok(client.calls.some(c => c.method === 'Runtime.evaluate' && String(c.params.expression).includes('"percentThreshold":57')));
 
     // 4) Config file edit -> updates via setConfig(...) and removes old newDocScriptId before adding replacement
-    const cfgPath = join(dir, 'config.json');
     const prevMtime = statSync(cfgPath).mtimeMs;
     const callCountBeforeCfg = client.calls.length;
     writeConfigAtomic(dir, { mode: 'confirm', percentThreshold: 55, tokenThreshold: 220_000 });
-    // Guarantee distinct mtimeMs across fast filesystems
     const nextTime = new Date(prevMtime + 2000);
     utimesSync(cfgPath, nextTime, nextTime);
 
     await controller.tick();
     const cfgCalls = client.calls.slice(callCountBeforeCfg);
     const removeIdx = cfgCalls.findIndex(
-      c => c.method === 'Page.removeScriptToEvaluateOnNewDocument' && c.params.identifier === 'doc-script-1',
+      c => c.method === 'Page.removeScriptToEvaluateOnNewDocument' && c.params.identifier === 'doc-script-2',
     );
     const reAddIdx = cfgCalls.findIndex(c => c.method === 'Page.addScriptToEvaluateOnNewDocument');
     const setCfgCalls = cfgCalls.filter(
@@ -566,7 +769,7 @@ describe('3. CDP Validation & Sidecar Controller', () => {
     assert.ok(reAddIdx > removeIdx, 'should register replacement after removing old newDocScriptId');
     assert.equal(setCfgCalls.length, 1);
     assert.ok(setCfgCalls[0].params.expression.includes('"percentThreshold":55'));
-    assert.deepEqual([...client.activeNewDocIds], ['doc-script-2']);
+    assert.deepEqual([...client.activeNewDocIds], ['doc-script-3']);
 
     // Second edit verifies NO accumulation of stale registrations
     const mtime2 = statSync(cfgPath).mtimeMs;
@@ -574,7 +777,7 @@ describe('3. CDP Validation & Sidecar Controller', () => {
     const nextTime2 = new Date(mtime2 + 2000);
     utimesSync(cfgPath, nextTime2, nextTime2);
     await controller.tick();
-    assert.deepEqual([...client.activeNewDocIds], ['doc-script-3']);
+    assert.deepEqual([...client.activeNewDocIds], ['doc-script-4']);
 
     // 5) Malformed config.json MUST keep last good config (no spurious flip to 'auto', no setConfig call)
     const callCountBeforeBad = client.calls.length;
@@ -590,15 +793,30 @@ describe('3. CDP Validation & Sidecar Controller', () => {
       0,
     );
     assert.equal(badCfgCalls.filter(c => c.method === 'Page.addScriptToEvaluateOnNewDocument').length, 0);
-    assert.deepEqual([...client.activeNewDocIds], ['doc-script-3']);
+    assert.deepEqual([...client.activeNewDocIds], ['doc-script-4']);
 
-    // 5b) Runtime.bindingCalled (__ptModAutoCompactBridge) saves config atomically and rotates newDocScriptId
+    // 5a) Spoofed executionContextId in Runtime.bindingCalled MUST be rejected!
+    client.opts.onEvent('Runtime.bindingCalled', {
+      name: '__ptModAutoCompactBridge',
+      executionContextId: 999,
+      payload: JSON.stringify({
+        type: 'saveConfig',
+        requestId: 'spoof-1',
+        config: { mode: 'off', percentThreshold: 91 },
+      }),
+    });
+    await waitMs(40);
+    assert.equal(loadConfigSafe(dir, null).ok, false, 'spoofed context must not overwrite config.json');
+
+    // 5b) Verified top-frame executionContextId (1) saves config atomically, sends ack, and rotates newDocScriptId
     const callCountBeforeBridge = client.calls.length;
     client.opts.onEvent('Runtime.bindingCalled', {
       name: '__ptModAutoCompactBridge',
+      executionContextId: 1,
       payload: JSON.stringify({
         type: 'saveConfig',
-        config: { mode: 'confirm', percentThreshold: 66, tokenThreshold: 260_000 },
+        requestId: 'req-ok-1',
+        config: { mode: 'confirm', percentThreshold: 66, tokenThreshold: 260_000, focusPreset: 'coding' },
       }),
     });
     await waitFor(
@@ -607,17 +825,39 @@ describe('3. CDP Validation & Sidecar Controller', () => {
       ),
       { timeoutMs: 2000, label: 'bridge saveConfig push' },
     );
-    assert.deepEqual([...client.activeNewDocIds], ['doc-script-4']);
+    assert.ok(
+      client.calls.slice(callCountBeforeBridge).some(
+        c => c.method === 'Runtime.evaluate' && String(c.params.expression).includes('onBridgeSaveResult?.("req-ok-1", true'),
+      ),
+    );
+    assert.deepEqual([...client.activeNewDocIds], ['doc-script-5']);
     const persisted = loadConfigSafe(dir, null);
     assert.equal(persisted.ok, true);
     assert.equal(persisted.config.percentThreshold, 66);
+    assert.equal(persisted.config.focusPreset, 'coding');
 
-    // 6) stop({ disposeRenderers: true }) removes newDocScriptId and calls dispose({ restoreDraft: true })
+    // 6) Removing plugin.json (uninstalled) triggers dispose & stop cleanly on next tick!
+    let exitReason = '';
+    const uninstallCtrl = createSidecarController({
+      dataDir: dir,
+      pollMs: 60_000,
+      installManifestPath: manifestPath,
+      readPort: () => port,
+      verifyBrowser: async () => ({ ok: true, browser: 'Chrome/130' }),
+      fetchTargets: async () => ({ ok: true, targets: [], error: '' }),
+      acquireLock: () => ({ acquired: true, lost: false, touch: () => true, release: () => {} }),
+      onLifecycleExit(reason) { exitReason = reason; },
+    });
+    rmSync(manifestPath, { force: true });
+    await uninstallCtrl.tick();
+    assert.equal(exitReason, 'uninstalled');
+
+    // 7) stop({ disposeRenderers: true }) removes newDocScriptId and calls dispose({ restoreDraft: true })
     const callCountBeforeStop = client.calls.length;
     await controller.stop({ disposeRenderers: true });
     const stopCalls = client.calls.slice(callCountBeforeStop);
     assert.ok(
-      stopCalls.some(c => c.method === 'Page.removeScriptToEvaluateOnNewDocument' && c.params.identifier === 'doc-script-4'),
+      stopCalls.some(c => c.method === 'Page.removeScriptToEvaluateOnNewDocument' && c.params.identifier === 'doc-script-5'),
       'stop must remove active newDocScriptId',
     );
     assert.ok(
@@ -660,14 +900,26 @@ describe('3. CDP Validation & Sidecar Controller', () => {
         touch: () => true,
         release: () => {},
       }),
-      cdpConnect: async () => ({
+      cdpConnect: async (_wsUrl, opts) => ({
         closed: false,
         async send(method, params = {}) {
+          if (method === 'Page.getFrameTree') {
+            return { frameTree: { frame: { id: 'f-bad', url: 'http://127.0.0.1:3000/c/boot' } } };
+          }
+          if (method === 'Runtime.enable') {
+            opts?.onEvent?.('Runtime.executionContextCreated', {
+              context: { id: 1, origin: 'http://127.0.0.1:3000', auxData: { isDefault: true, type: 'default', frameId: 'f-bad' } },
+            });
+            return {};
+          }
           if (method === 'Page.addScriptToEvaluateOnNewDocument') {
             injectedSources.push(String(params.source || ''));
             return { identifier: 'bad-doc-1' };
           }
           if (method === 'Runtime.evaluate') {
+            if (String(params.expression || '').includes('.surface-composer-card')) {
+              return { result: { value: true } };
+            }
             return { result: { value: false } };
           }
           return {};
@@ -682,7 +934,7 @@ describe('3. CDP Validation & Sidecar Controller', () => {
     await controller.stop({ disposeRenderers: false });
   });
 
-  it('runProbe on a brand-new empty temp dataDir writes ZERO files (strictly read-only)', async (t) => {
+  it('runProbe on a brand-new empty temp dataDir writes ZERO files and redacts focusPrompt/convState by default', async (t) => {
     const emptyDir = makeTempDir('auto-compact-probe-empty-');
     const nonexistentSubDir = join(emptyDir, 'never-created');
     t.after(() => rmSync(emptyDir, { recursive: true, force: true }));
@@ -698,6 +950,372 @@ describe('3. CDP Validation & Sidecar Controller', () => {
     assert.equal(res2.ok, false);
     assert.equal(existsSync(nonexistentSubDir), false);
     assert.deepEqual(readdirSync(emptyDir), []);
+
+    // Cold read on malformed config.json fails closed to mode='off' in probe too!
+    const badCfgDir = makeTempDir('auto-compact-probe-badcfg-');
+    t.after(() => rmSync(badCfgDir, { recursive: true, force: true }));
+    writeFileSync(join(badCfgDir, 'config.json'), '{"mode":"invalid"}', 'utf8');
+    const res3 = await runProbe({ dataDir: badCfgDir, env });
+    assert.equal(res3.configOk, false);
+    assert.equal(res3.configError, 'INVALID_CONFIG_MODE');
+  });
+
+  it('computeEngineHash changes when script body or version changes', () => {
+    const baseHash = computeEngineHash('1.0.0');
+    assert.match(baseHash, /^[0-9a-f]{16}$/);
+    const hA = computeEngineHash('1.0.0', '(() => { return "a"; })()');
+    const hB = computeEngineHash('1.0.0', '(() => { return "b"; })()');
+    const hVer = computeEngineHash('1.0.1', '(() => { return "a"; })()');
+    assert.match(hA, /^[0-9a-f]{16}$/);
+    assert.notEqual(hA, hB);
+    assert.notEqual(hA, hVer);
+  });
+
+  it('createSidecarController caches non-Hub DOM probe failures for 30s and invalidates on URL change', async (t) => {
+    const dir = makeTempDir('auto-compact-neg-cache-');
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeConfigAtomic(dir, { mode: 'confirm' });
+
+    let fakeNow = 10_000;
+    let connectCalls = 0;
+    let probeShouldPass = false;
+    const devTarget = {
+      id: 'target-dev-cache',
+      type: 'page',
+      title: 'Dev App',
+      url: 'http://localhost:3000/page-1',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/target-dev-cache',
+    };
+
+    const controller = createSidecarController({
+      dataDir: dir,
+      pollMs: 60_000,
+      now: () => fakeNow,
+      readPort: () => 9222,
+      verifyBrowser: async () => ({ ok: true, browser: 'Chrome/130' }),
+      fetchTargets: async () => ({ ok: true, targets: [devTarget], error: '' }),
+      acquireLock: () => ({ acquired: true, lost: false, touch: () => true, release: () => {} }),
+      cdpConnect: async (_wsUrl, opts) => {
+        connectCalls += 1;
+        let closed = false;
+        return {
+          get closed() { return closed; },
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') {
+              return { frameTree: { frame: { id: 'f-dev', url: devTarget.url } } };
+            }
+            if (method === 'Runtime.enable') {
+              opts?.onEvent?.('Runtime.executionContextCreated', {
+                context: { id: 1, origin: 'http://localhost:3000', auxData: { isDefault: true, type: 'default', frameId: 'f-dev' } },
+              });
+              return {};
+            }
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+              return { identifier: 'doc-dev-1' };
+            }
+            if (method === 'Runtime.evaluate') {
+              const expr = String(params.expression || '');
+              if (expr.includes('.surface-composer-card') && !expr.includes('globalThis.__ptModAutoCompact =')) {
+                return { result: { value: probeShouldPass } };
+              }
+              return { result: { value: false } };
+            }
+            return {};
+          },
+          close() { closed = true; opts?.onClose?.(); },
+        };
+      },
+    });
+    t.after(() => controller.stop({ disposeRenderers: false }));
+
+    // Tick 1: DOM probe fails -> target cached for 30s
+    await controller.tick();
+    assert.equal(connectCalls, 1);
+    assert.equal(controller.clientCount, 0);
+
+    // Tick 2 within 30s with same URL -> skipped without cdpConnect
+    fakeNow += 15_000;
+    await controller.tick();
+    assert.equal(connectCalls, 1);
+
+    // Tick 3 with changed URL -> negative cache invalidated immediately
+    fakeNow += 5_000;
+    devTarget.url = 'http://localhost:3000/page-2';
+    await controller.tick();
+    assert.equal(connectCalls, 2);
+    assert.equal(controller.clientCount, 0);
+
+    // Tick 4 within 30s of Tick 3 -> skipped again
+    fakeNow += 29_000;
+    await controller.tick();
+    assert.equal(connectCalls, 2);
+
+    // Tick 5 after 30s TTL expiry -> re-probed and attached once probe passes
+    fakeNow += 2_000;
+    probeShouldPass = true;
+    await controller.tick();
+    assert.equal(connectCalls, 3);
+    assert.equal(controller.clientCount, 1);
+  });
+
+  it('createSidecarController serializes syncEntryDocumentScriptAndConfig per entry via syncChain', async (t) => {
+    const dir = makeTempDir('auto-compact-sync-chain-');
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeConfigAtomic(dir, { mode: 'confirm', percentThreshold: 60 });
+
+    const target = {
+      id: 'target-serial',
+      type: 'page',
+      title: 'Antigravity Hub',
+      url: 'http://127.0.0.1:3000/c/s1',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/target-serial',
+    };
+
+    let nextDocId = 1;
+    const activeNewDocIds = new Set();
+    const events = [];
+    let clientRef = null;
+    let clientOpts = null;
+    let releaseFirstRemove = null;
+    let holdFirstRemove = false;
+
+    const controller = createSidecarController({
+      dataDir: dir,
+      pollMs: 60_000,
+      readPort: () => 9222,
+      verifyBrowser: async () => ({ ok: true, browser: 'Chrome/130' }),
+      fetchTargets: async () => ({ ok: true, targets: [target], error: '' }),
+      acquireLock: () => ({ acquired: true, lost: false, touch: () => true, release: () => {} }),
+      cdpConnect: async (_wsUrl, opts) => {
+        clientOpts = opts;
+        let injectedHash = null;
+        let closed = false;
+        clientRef = {
+          get closed() { return closed; },
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') {
+              return { frameTree: { frame: { id: 'f-s1', url: target.url } } };
+            }
+            if (method === 'Runtime.enable') {
+              opts?.onEvent?.('Runtime.executionContextCreated', {
+                context: { id: 1, origin: 'http://127.0.0.1:3000', auxData: { isDefault: true, type: 'default', frameId: 'f-s1' } },
+              });
+              return {};
+            }
+            if (method === 'Page.removeScriptToEvaluateOnNewDocument') {
+              events.push(`remove:start:${params.identifier}`);
+              if (holdFirstRemove) {
+                holdFirstRemove = false;
+                await new Promise(resolve => { releaseFirstRemove = resolve; });
+              }
+              activeNewDocIds.delete(params.identifier);
+              events.push(`remove:done:${params.identifier}`);
+              return {};
+            }
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+              const id = `doc-${nextDocId++}`;
+              activeNewDocIds.add(id);
+              events.push(`add:${id}`);
+              return { identifier: id };
+            }
+            if (method === 'Runtime.evaluate') {
+              const expr = String(params.expression || '');
+              if (expr.includes('?.buildHash ===')) {
+                const match = expr.match(/===\s*"([^"]+)"/);
+                return { result: { value: injectedHash === (match ? match[1] : '') } };
+              }
+              if (expr.includes('globalThis.__ptModAutoCompact?.setConfig?.(')) {
+                const m = expr.match(/"percentThreshold":(\d+)/);
+                events.push(`setConfig:${m ? m[1] : '?'}`);
+                return { result: { value: true } };
+              }
+              if (expr.includes('.surface-composer-card') && !expr.includes('globalThis.__ptModAutoCompact =')) {
+                return { result: { value: true } };
+              }
+              const m = expr.match(/"buildHash":"([^"]+)"/);
+              if (m) injectedHash = m[1];
+              return { result: { value: undefined } };
+            }
+            return {};
+          },
+          close() { closed = true; opts?.onClose?.(); },
+        };
+        return clientRef;
+      },
+    });
+    t.after(() => controller.stop({ disposeRenderers: false }));
+
+    await controller.tick();
+    assert.deepEqual([...activeNewDocIds], ['doc-1']);
+    events.length = 0;
+
+    // Trigger tick() config sync (percentThreshold=55) and pause on remove(doc-1)
+    const cfgPath = join(dir, 'config.json');
+    const prevMtime = statSync(cfgPath).mtimeMs;
+    writeConfigAtomic(dir, { mode: 'confirm', percentThreshold: 55 });
+    utimesSync(cfgPath, new Date(prevMtime + 2000), new Date(prevMtime + 2000));
+    holdFirstRemove = true;
+
+    const tickPromise = controller.tick();
+    await waitFor(() => typeof releaseFirstRemove === 'function', { timeoutMs: 2000, label: 'paused removeScript' });
+
+    // Concurrently trigger UI bridge save (percentThreshold=77) while tick's sync is in flight!
+    clientOpts.onEvent('Runtime.bindingCalled', {
+      name: '__ptModAutoCompactBridge',
+      executionContextId: 1,
+      payload: JSON.stringify({
+        type: 'saveConfig',
+        requestId: 'serial-1',
+        config: { mode: 'confirm', percentThreshold: 77 },
+      }),
+    });
+    await waitMs(30);
+    // Bridge sync MUST NOT have started remove/add before first sync finished!
+    assert.deepEqual(events, ['remove:start:doc-1']);
+
+    releaseFirstRemove();
+    await tickPromise;
+    await waitFor(() => events.includes('setConfig:77'), { timeoutMs: 2000, label: 'serialized bridge sync completion' });
+
+    assert.deepEqual(events, [
+      'remove:start:doc-1',
+      'remove:done:doc-1',
+      'add:doc-2',
+      'setConfig:55',
+      'remove:start:doc-2',
+      'remove:done:doc-2',
+      'add:doc-3',
+      'setConfig:77',
+    ]);
+    assert.deepEqual([...activeNewDocIds], ['doc-3']);
+  });
+
+  it('createSidecarController fails closed on Page.getFrameTree error, ignores subframe contexts, and stops after 3 consecutive touch() failures', async (t) => {
+    const dir = makeTempDir('auto-compact-p1-6-7-');
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeConfigAtomic(dir, { mode: 'confirm' });
+
+    const target = {
+      id: 'target-frame-test',
+      type: 'page',
+      title: 'Antigravity Hub',
+      url: 'http://127.0.0.1:3000/c/ft1',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/target-frame-test',
+    };
+
+    // 1) Page.getFrameTree failure rejects attach
+    const ctrlBadTree = createSidecarController({
+      dataDir: dir,
+      pollMs: 60_000,
+      readPort: () => 9222,
+      verifyBrowser: async () => ({ ok: true, browser: 'Chrome/130' }),
+      fetchTargets: async () => ({ ok: true, targets: [target], error: '' }),
+      acquireLock: () => ({ acquired: true, lost: false, touch: () => true, release: () => {} }),
+      cdpConnect: async (_wsUrl, opts) => {
+        let closed = false;
+        return {
+          get closed() { return closed; },
+          async send(method) {
+            if (method === 'Page.getFrameTree') throw new Error('getFrameTree failed');
+            return {};
+          },
+          close() { closed = true; opts?.onClose?.(); },
+        };
+      },
+    });
+    t.after(() => ctrlBadTree.stop({ disposeRenderers: false }));
+    await ctrlBadTree.tick();
+    assert.equal(ctrlBadTree.clientCount, 0);
+
+    // 2) Subframe executionContextCreated is ignored; only matching topFrameId is trusted
+    let attachedClientOpts = null;
+    let onlySubframe = true;
+    const ctrlFrameGuard = createSidecarController({
+      dataDir: dir,
+      pollMs: 60_000,
+      readPort: () => 9222,
+      verifyBrowser: async () => ({ ok: true, browser: 'Chrome/130' }),
+      fetchTargets: async () => ({ ok: true, targets: [target], error: '' }),
+      acquireLock: () => ({ acquired: true, lost: false, touch: () => true, release: () => {} }),
+      cdpConnect: async (_wsUrl, opts) => {
+        attachedClientOpts = opts;
+        let closed = false;
+        return {
+          get closed() { return closed; },
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') {
+              return { frameTree: { frame: { id: 'frame-top', url: target.url } } };
+            }
+            if (method === 'Runtime.enable') {
+              opts?.onEvent?.('Runtime.executionContextCreated', {
+                context: { id: 99, origin: 'http://127.0.0.1:3000', auxData: { isDefault: true, type: 'default', frameId: 'frame-sub' } },
+              });
+              if (!onlySubframe) {
+                opts?.onEvent?.('Runtime.executionContextCreated', {
+                  context: { id: 1, origin: 'http://127.0.0.1:3000', auxData: { isDefault: true, type: 'default', frameId: 'frame-top' } },
+                });
+              }
+              return {};
+            }
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'doc-top-1' };
+            if (method === 'Runtime.evaluate') {
+              if (String(params.expression || '').includes('.surface-composer-card') && !String(params.expression || '').includes('globalThis.__ptModAutoCompact =')) {
+                return { result: { value: true } };
+              }
+              return { result: { value: false } };
+            }
+            return {};
+          },
+          close() { closed = true; opts?.onClose?.(); },
+        };
+      },
+    });
+    t.after(() => ctrlFrameGuard.stop({ disposeRenderers: false }));
+
+    await ctrlFrameGuard.tick();
+    assert.equal(ctrlFrameGuard.clientCount, 0, 'subframe context alone must fail attach');
+
+    onlySubframe = false;
+    await ctrlFrameGuard.tick();
+    assert.equal(ctrlFrameGuard.clientCount, 1);
+
+    // Bridge call from subframe context 99 must be rejected while top context 1 succeeds
+    attachedClientOpts.onEvent('Runtime.bindingCalled', {
+      name: '__ptModAutoCompactBridge',
+      executionContextId: 99,
+      payload: JSON.stringify({ type: 'saveConfig', requestId: 'sub-rej', config: { mode: 'off', percentThreshold: 88 } }),
+    });
+    await waitMs(30);
+    assert.equal(loadConfigSafe(dir, null).config.percentThreshold, 60);
+
+    // 3) Sidecar stops after 3 consecutive non-lost lock.touch() failures (and resets on success)
+    let touchQueue = [false, false, true, false, false, false];
+    let exitReason = '';
+    const ctrlTouch = createSidecarController({
+      dataDir: dir,
+      pollMs: 60_000,
+      readPort: () => 9222,
+      verifyBrowser: async () => ({ ok: false, reason: 'skip' }),
+      acquireLock: () => ({
+        acquired: true,
+        lost: false,
+        touch() { return touchQueue.length ? touchQueue.shift() : false; },
+        release() {},
+      }),
+      onLifecycleExit(reason) { exitReason = reason; },
+    });
+    t.after(() => ctrlTouch.stop({ disposeRenderers: false }));
+
+    await ctrlTouch.tick(); // fail #1
+    await ctrlTouch.tick(); // fail #2
+    assert.equal(exitReason, '');
+    await ctrlTouch.tick(); // success -> resets consecutiveTouchFailures to 0
+    assert.equal(exitReason, '');
+    await ctrlTouch.tick(); // fail #1
+    await ctrlTouch.tick(); // fail #2
+    assert.equal(exitReason, '');
+    await ctrlTouch.tick(); // fail #3 -> stops
+    assert.equal(exitReason, 'lock-touch-failed');
   });
 });
 
@@ -1161,7 +1779,11 @@ class FakeLocalStorage {
   }
 }
 
-function createFakeLexical({ onSetEditorState = null } = {}) {
+function createFakeLexical({
+  onSetEditorState = null,
+  enableContextScopeMention = false,
+  contextScopeText = '/compact',
+} = {}) {
   let keyCounter = 1;
   const nextKey = () => String(keyCounter++);
 
@@ -1200,6 +1822,33 @@ function createFakeLexical({ onSetEditorState = null } = {}) {
     toJSON() {
       return {
         type: 'beautifulMention',
+        trigger: this.__trigger,
+        value: this.__value,
+        data: this.__data ? JSON.parse(JSON.stringify(this.__data)) : null,
+      };
+    }
+  }
+
+  class FakeContextScopeItemMentionNode {
+    constructor(trigger = '@', value = 'contextScopeItemMention', data = null) {
+      this.__type = 'contextScopeItemMention';
+      this.__key = nextKey();
+      this.__trigger = trigger;
+      this.__value = value;
+      this.__data = data ? JSON.parse(JSON.stringify(data)) : null;
+    }
+    static importJSON(json) {
+      return new FakeContextScopeItemMentionNode(json?.trigger, json?.value, json?.data);
+    }
+    getType() { return 'contextScopeItemMention'; }
+    getValue() { return this.__value; }
+    getTrigger() { return this.__trigger; }
+    getData() { return this.__data; }
+    getTextContent() { return contextScopeText; }
+    clone() { return new FakeContextScopeItemMentionNode(this.__trigger, this.__value, this.__data); }
+    toJSON() {
+      return {
+        type: 'contextScopeItemMention',
         trigger: this.__trigger,
         value: this.__value,
         data: this.__data ? JSON.parse(JSON.stringify(this.__data)) : null,
@@ -1304,12 +1953,17 @@ function createFakeLexical({ onSetEditorState = null } = {}) {
 
   let currentState = makeEditorState(new FakeRootNode());
 
+  const nodeEntries = [
+    ['paragraph', { klass: FakeParagraphNode }],
+    ['text', { klass: FakeLexicalTextNode }],
+    ['beautifulMention', { klass: FakeBeautifulMentionNode }],
+  ];
+  if (enableContextScopeMention) {
+    nodeEntries.push(['contextScopeItemMention', { klass: FakeContextScopeItemMentionNode }]);
+  }
+
   const editor = {
-    _nodes: new Map([
-      ['paragraph', { klass: FakeParagraphNode }],
-      ['text', { klass: FakeLexicalTextNode }],
-      ['beautifulMention', { klass: FakeBeautifulMentionNode }],
-    ]),
+    _nodes: new Map(nodeEntries),
     getEditorState() {
       return currentState;
     },
@@ -1378,8 +2032,15 @@ function createRendererHarness({
   onCompactSubmit = null,
   onMessageSubmit = null,
   onSetEditorState = null,
+  onLexicalUpdate = null,
   seedLocalStorage = null,
   bridgeHandler = null,
+  sendWithModEnter = false,
+  disableBmImportJson = false,
+  enableSlashMenuFallback = false,
+  enableContextScopeMention = false,
+  contextScopeText = '/compact',
+  nowFn = null,
 } = {}) {
   const doc = new FakeDocument();
   const storage = new FakeLocalStorage();
@@ -1390,6 +2051,7 @@ function createRendererHarness({
   }
 
   let cascadeId = initialCascadeId;
+  let modEnterRequired = Boolean(sendWithModEnter);
   const usageByCascade = new Map([[initialCascadeId, { ...initialUsage }]]);
   const runningConversations = new Set();
   const attachmentsByCascade = new Map([[initialCascadeId, [...initialAttachments]]]);
@@ -1397,6 +2059,7 @@ function createRendererHarness({
   const bridgePayloads = [];
   const activeTimeouts = new Set();
   const activeIntervals = new Set();
+  const windowListeners = new Map();
 
   const container = doc.createElement('div');
   const card = doc.createElement('div');
@@ -1413,8 +2076,57 @@ function createRendererHarness({
   container.appendChild(card);
   doc.body.appendChild(container);
 
-  const lexical = createFakeLexical({ onSetEditorState });
+  const lexical = createFakeLexical({
+    onSetEditorState,
+    enableContextScopeMention,
+    contextScopeText,
+  });
   lexical.setText(initialText);
+  const origUpdate = lexical.update.bind(lexical);
+  lexical.update = fn => {
+    origUpdate(fn);
+    onLexicalUpdate?.(lexical, api);
+    if (enableSlashMenuFallback && lexical.getText().trim() === '/compact' && !card.querySelector('[data-testid="fake-slash-menu"]')) {
+      const menu = doc.createElement('div');
+      menu.setAttribute('role', 'listbox');
+      menu.setAttribute('data-testid', 'fake-slash-menu');
+      const opt = doc.createElement('button');
+      opt.setAttribute('role', 'option');
+      opt.textContent = 'compact';
+      opt.addEventListener('click', () => {
+        // Replicate native Lexical mention chip creation on menu click.
+        const chip = doc.createElement('span');
+        chip.setAttribute('data-lexical-beautiful-mention-trigger', '/');
+        chip.setAttribute('data-lexical-beautiful-mention-value', 'compact');
+        chip.textContent = '/compact';
+        editorEl.appendChild(chip);
+        menu.remove();
+        // Temporarily expose beautifulMention node in editor state for verification.
+        const st = lexical.getEditorState();
+        const root = st._nodeMap.get('root');
+        root.clear();
+        const p = new (lexical._nodes.get('paragraph').klass)();
+        p.append({
+          __type: 'beautifulMention',
+          __trigger: '/',
+          __value: 'compact',
+          getType: () => 'beautifulMention',
+          getValue: () => 'compact',
+          getTextContent: () => '/compact',
+          exportJSON: () => ({ type: 'beautifulMention', version: 1, trigger: '/', value: 'compact' }),
+          clone() { return this; },
+          toJSON() { return this.exportJSON(); },
+        });
+        root.append(p);
+        st.rebuild();
+      });
+      menu.appendChild(opt);
+      card.appendChild(menu);
+    }
+  };
+  if (disableBmImportJson) {
+    lexical._nodes.delete('beautifulMention');
+  }
   editorEl.__lexicalEditor = lexical;
 
   const getUsage = cid => usageByCascade.get(cid) || { usedPercent: 10, usedTokens: 20_000, maxTokens: 1_000_000, compactedPending: false };
@@ -1447,7 +2159,18 @@ function createRendererHarness({
       for (const p of tree.children || []) {
         for (const c of p.children || []) flatNodes.push(c);
       }
-      const mentionNode = flatNodes.find(n => n.type === 'beautifulMention' && n.trigger === '/' && n.value === 'compact') || null;
+      const mentionNode = flatNodes.find(n => {
+        if (n.type === 'beautifulMention' && n.trigger === '/' && n.value === 'compact') return true;
+        if (n.type === 'contextScopeItemMention') {
+          try {
+            const parsed = JSON.parse(String(n.data?.data || ''));
+            return parsed?.slashCommand?.info?.name === 'compact' && contextScopeText !== '@contextScopeItemMention';
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      }) || null;
       const isPlainCompactText = !mentionNode && text.trim().startsWith('/compact');
       const record = {
         cascadeId,
@@ -1483,7 +2206,7 @@ function createRendererHarness({
         }
       } else {
         if (onMessageSubmit) {
-          onMessageSubmit(record, api);
+          return onMessageSubmit(record, api);
         } else {
           lexical.clear();
         }
@@ -1494,6 +2217,7 @@ function createRendererHarness({
   editorEl.__reactFiber$test = {
     get memoizedProps() {
       return {
+        sendWithModEnter: modEnterRequired,
         value: {
           cascadeId,
           inputBoxRef: { current: box },
@@ -1511,7 +2235,7 @@ function createRendererHarness({
 
   const sandbox = {
     console,
-    Date,
+    Date: nowFn ? class extends Date { static now() { return nowFn(); } } : Date,
     Math,
     JSON,
     Map,
@@ -1530,6 +2254,14 @@ function createRendererHarness({
     NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
     Event: FakeEvent,
     KeyboardEvent: FakeKeyboardEvent,
+    addEventListener(type, fn) {
+      let set = windowListeners.get(type);
+      if (!set) { set = new Set(); windowListeners.set(type, set); }
+      set.add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
     setTimeout(fn, ms, ...args) {
       const id = setTimeout(() => {
         activeTimeouts.delete(id);
@@ -1591,11 +2323,15 @@ function createRendererHarness({
     setAttachments(cid, items) {
       attachmentsByCascade.set(cid, [...items]);
     },
+    setSendWithModEnter(val) {
+      modEnterRequired = Boolean(val);
+    },
     switchConversation(nextCid, { text = '', usage = { usedPercent: 15, usedTokens: 40_000, maxTokens: 1_000_000, compactedPending: false }, attachments = [] } = {}) {
       cascadeId = nextCid;
       if (!usageByCascade.has(nextCid)) usageByCascade.set(nextCid, { ...usage });
       if (!attachmentsByCascade.has(nextCid)) attachmentsByCascade.set(nextCid, [...attachments]);
       lexical.setText(text);
+      for (const fn of windowListeners.get('popstate') || []) fn();
     },
     pressEnter(opts = {}) {
       const ev = new FakeKeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, ...opts });
@@ -1690,7 +2426,7 @@ describe('4. Generated Renderer node:vm Harness Tests', { concurrency: 6 }, () =
     assert.equal(harness.sandbox.__ptModAutoCompact.getState().convState.compactionsCount, 1);
   });
 
-  it('Test B (Cancel during 100ms pre-resend settle): prevents second submit and leaves draft restored', async (t) => {
+  it('Test B (Cancel during 180ms pre-resend settle): prevents second submit and leaves draft restored', async (t) => {
     let clickedCancelDuringSettle = false;
     let harnessRef = null;
 
@@ -1699,9 +2435,9 @@ describe('4. Generated Renderer node:vm Harness Tests', { concurrency: 6 }, () =
       initialUsage: { usedPercent: 75, usedTokens: 350_000, maxTokens: 1_000_000 },
       initialText: 'Do not send me if cancelled',
       initialAttachments: [{ id: 'att-b', name: 'spec.md' }],
-      onSetEditorState(state) {
-        // Triggered right when restoreDraft() restores snapshot just before the 100ms pre-resend settle sleep
-        if (!clickedCancelDuringSettle && state._root.getTextContent() === 'Do not send me if cancelled') {
+      onLexicalUpdate(lex) {
+        // Triggered right when dirty-safe restoreDraft() sets plain text via setComposerLines before the 180ms pre-resend settle sleep
+        if (!clickedCancelDuringSettle && lex.getText() === 'Do not send me if cancelled') {
           const cancelBtn = harnessRef?.doc.querySelector('[data-testid="ptmod-auto-compact-cancel"]');
           if (cancelBtn) {
             clickedCancelDuringSettle = true;
@@ -1717,7 +2453,7 @@ describe('4. Generated Renderer node:vm Harness Tests', { concurrency: 6 }, () =
 
     await waitFor(() => clickedCancelDuringSettle && !harness.sandbox.__ptModAutoCompact.getState().activeJob, {
       timeoutMs: 4000,
-      label: 'cancel during 100ms pre-resend settle',
+      label: 'cancel during 180ms pre-resend settle',
     });
 
     assert.equal(clickedCancelDuringSettle, true);
@@ -1916,20 +2652,24 @@ describe('4. Generated Renderer node:vm Harness Tests', { concurrency: 6 }, () =
     assert.equal(toast.getAttribute('data-tone'), 'warn');
   });
 
-  it('Test H (Mode B confirm): leaves draft+attachments untouched, Escape dismisses (0 submits), 本次直接发送 submits once, 压缩后发送 runs Mode A', async (t) => {
+  it('Test H (Mode B confirm): leaves draft+attachments untouched, editable temporary focus input, Escape dismisses, 本次直接发送 submits once, 压缩后发送 ignores autoResend=false', async (t) => {
     const initialAtts = [{ id: 'doc-1', name: 'notes.pdf' }];
     const harness = createRendererHarness({
-      config: { mode: 'confirm', autoResend: true },
+      config: { mode: 'confirm', autoResend: false, focusPreset: 'coding' },
       initialUsage: { usedPercent: 75, usedTokens: 350_000, maxTokens: 1_000_000 },
       initialText: 'Confirm mode message',
       initialAttachments: initialAtts,
     });
     t.after(() => harness.destroy());
 
-    // 1) Pressing Enter mounts confirm banner and leaves draft + attachments completely untouched
+    // 1) Pressing Enter mounts confirm banner with pre-filled preset focus input and leaves draft + attachments untouched
     const ev1 = harness.pressEnter();
     assert.equal(ev1.defaultPrevented, true);
-    assert.ok(harness.doc.querySelector('[data-testid="ptmod-auto-compact-confirm"]'));
+    const confirmBanner = harness.doc.querySelector('[data-testid="ptmod-auto-compact-confirm"]');
+    assert.ok(confirmBanner);
+    const confirmFocusInput = confirmBanner.querySelector('[data-testid="ptmod-auto-compact-confirm-focus"]');
+    assert.ok(confirmFocusInput, 'Mode B confirm banner must render temporary editable focus input');
+    assert.equal(confirmFocusInput.value, FOCUS_PRESET_PROMPTS.coding);
     assert.equal(harness.lexical.getText(), 'Confirm mode message');
     assert.deepEqual(harness.box.getMediaAttachments(), initialAtts);
     assert.equal(harness.submissions.length, 0);
@@ -1953,13 +2693,16 @@ describe('4. Generated Renderer node:vm Harness Tests', { concurrency: 6 }, () =
     assert.equal(harness.submissions[0].text, 'Confirm mode message');
     assert.deepEqual(harness.submissions[0].attachments, initialAtts);
 
-    // 4) Next message (after 300ms bypassUntilMs window) MUST still prompt confirm (no leaked bypassOnce!),
-    //    then clicking "压缩后发送" runs full Mode A two-phase flow!
-    await waitMs(350);
+    // 4) Next message MUST still prompt confirm (no leaked bypassOnce!),
+    //    editing temporary focus input applies to /compact WITHOUT mutating global config,
+    //    and clicking "压缩后发送" sends even when autoResend=false!
     harness.lexical.setText('Second message after send-now');
     harness.setAttachments('conv-a', initialAtts);
     const ev3 = harness.pressEnter();
     assert.equal(ev3.defaultPrevented, true, 'next send after 本次直接发送 must still trigger confirm banner');
+    const confirmFocus2 = harness.doc.querySelector('[data-testid="ptmod-auto-compact-confirm-focus"]');
+    assert.ok(confirmFocus2);
+    confirmFocus2.value = FOCUS_PRESET_PROMPTS.coding + ' 额外保留测试端口';
     const compactSendBtn = harness.doc.querySelector('[data-testid="ptmod-auto-compact-confirm-compact-send"]');
     assert.ok(compactSendBtn, 'confirm banner should mount for subsequent message');
     compactSendBtn.click();
@@ -1970,12 +2713,16 @@ describe('4. Generated Renderer node:vm Harness Tests', { concurrency: 6 }, () =
     });
 
     assert.equal(harness.submissions[1].isCompactPill, true);
+    const focusNode = harness.submissions[1].flatNodes.find(n => n.type === 'text');
+    assert.equal(focusNode?.text, ' ' + FOCUS_PRESET_PROMPTS.coding + ' 额外保留测试端口');
+    assert.equal(harness.sandbox.__ptModAutoCompact.config.focusPreset, 'coding');
+    assert.equal(harness.sandbox.__ptModAutoCompact.config.focusPrompt, '');
     assert.equal(harness.submissions[2].isCompactPill, false);
     assert.equal(harness.submissions[2].text, 'Second message after send-now');
     assert.deepEqual(harness.submissions[2].attachments, initialAtts);
   });
 
-  it('Test I (Opt-in localStorage backup & TTL purge + in-UI setConfig / bridge save without disposing running jobs)', async (t) => {
+  it('Test I (Opt-in localStorage backup, focusPreset UI, always-reachable gear even in off mode, bridge save ack, and hot config)', async (t) => {
     const expiredTs = Date.now() - 11 * 60 * 1000;
     const freshTs = Date.now() - 30 * 1000;
 
@@ -1986,7 +2733,6 @@ describe('4. Generated Renderer node:vm Harness Tests', { concurrency: 6 }, () =
         'ptmod:auto-compact:draft:conv-old': { jobId: 'j1', cascadeId: 'conv-old', text: 'stale', savedAt: freshTs },
       },
       onCompactSubmit(rec, api) {
-        // Check localStorage right during active job: must NOT have written backup!
         assert.equal(api.storage.getItem('ptmod:auto-compact:draft:conv-a'), null);
         api.lexical.clear();
         api.runningConversations.add(rec.cascadeId);
@@ -2001,15 +2747,22 @@ describe('4. Generated Renderer node:vm Harness Tests', { concurrency: 6 }, () =
     hOptOut.pressEnter();
     await waitFor(() => hOptOut.submissions.length >= 2 && !hOptOut.sandbox.__ptModAutoCompact.getState().activeJob, { timeoutMs: 4000 });
 
-    // Part 2: persistDraftBackup=true purges expired TTL (>10min), keeps fresh backup,
-    //         and in-UI bridge save + setConfig / same-hash re-injection do NOT dispose a running job!
+    // Part 2: Below-threshold & mode='off' STILL show gear button; focusPreset dropdown toggles custom input and saves immediately!
+    let hRef = null;
     const hOptIn = createRendererHarness({
-      config: { mode: 'auto', persistDraftBackup: true, percentThreshold: 60 },
+      config: { mode: 'off', persistDraftBackup: true, percentThreshold: 60 },
+      initialUsage: { usedPercent: 12, usedTokens: 20_000, maxTokens: 1_000_000 },
       seedLocalStorage: {
         'ptmod:auto-compact:draft:conv-expired': { jobId: 'exp', cascadeId: 'conv-expired', text: 'too old', savedAt: expiredTs },
         'ptmod:auto-compact:draft:conv-fresh': { jobId: 'fr', cascadeId: 'conv-fresh', text: 'still valid', savedAt: freshTs },
       },
       initialText: 'Job running during config save',
+      bridgeHandler(raw) {
+        const msg = JSON.parse(raw);
+        if (msg.requestId) {
+          hRef?.sandbox?.__ptModAutoCompact?.onBridgeSaveResult?.(msg.requestId, true, '');
+        }
+      },
       onCompactSubmit(rec, api) {
         api.lexical.clear();
         api.runningConversations.add(rec.cascadeId);
@@ -2019,29 +2772,58 @@ describe('4. Generated Renderer node:vm Harness Tests', { concurrency: 6 }, () =
         }, 250);
       },
     });
+    hRef = hOptIn;
     t.after(() => hOptIn.destroy());
 
     // Expired purged, fresh kept
     assert.equal(hOptIn.storage.getItem('ptmod:auto-compact:draft:conv-expired'), null);
     assert.ok(hOptIn.storage.getItem('ptmod:auto-compact:draft:conv-fresh'));
 
-    // Open in-UI settings via badge gear button and save via __ptModAutoCompactBridge
+    // Gear button must be reachable even when mode='off' and below threshold!
     const gearBtn = hOptIn.doc.querySelector('[data-testid="ptmod-auto-compact-gear"]');
-    assert.ok(gearBtn, 'badge gear button should be mounted when above threshold');
+    assert.ok(gearBtn, 'badge gear button must stay reachable in off mode and below threshold');
     gearBtn.click();
     const settingsPanel = hOptIn.doc.querySelector('[data-testid="ptmod-auto-compact-settings"]');
     assert.ok(settingsPanel, 'settings panel should open');
+
+    const presetSelect = settingsPanel.querySelector('[data-testid="ptmod-auto-compact-focus-preset"]');
+    const customRow = settingsPanel.querySelector('[data-testid="ptmod-auto-compact-focus-prompt-row"]');
+    const customInput = settingsPanel.querySelector('[data-testid="ptmod-auto-compact-focus-prompt"]');
+    assert.ok(presetSelect && customRow && customInput);
+    assert.equal(customRow.style.display, 'none', 'custom focusPrompt row hidden unless preset=custom');
+
+    // Selecting 'coding' immediately persists via bridge without closing panel
+    presetSelect.value = 'coding';
+    presetSelect.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+    assert.equal(hOptIn.bridgePayloads.length, 1);
+    assert.equal(JSON.parse(hOptIn.bridgePayloads[0]).config.focusPreset, 'coding');
+    assert.equal(customRow.style.display, 'none');
+
+    // Selecting 'custom' expands custom input row and persists immediately
+    presetSelect.value = 'custom';
+    presetSelect.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+    assert.equal(customRow.style.display, '');
+    assert.equal(hOptIn.bridgePayloads.length, 2);
+    customInput.value = 'keep schema invariants';
+    customInput.dispatchEvent(new FakeEvent('change', { bubbles: true }));
+    assert.equal(hOptIn.bridgePayloads.length, 3);
+    assert.equal(JSON.parse(hOptIn.bridgePayloads[2]).config.focusPrompt, 'keep schema invariants');
+
+    // Switch mode back to 'auto', raise usage, save via Save button
+    hOptIn.setUsage('conv-a', { usedPercent: 75, usedTokens: 350_000, maxTokens: 1_000_000 });
     const modeSelect = settingsPanel.querySelector('[data-testid="ptmod-auto-compact-mode-select"]');
     modeSelect.value = 'auto';
     modeSelect.dispatchEvent(new FakeEvent('change', { bubbles: true }));
     const saveBtn = settingsPanel.querySelector('[data-testid="ptmod-auto-compact-save"]');
     saveBtn.click();
 
-    assert.equal(hOptIn.bridgePayloads.length, 1);
-    const savedPayload = JSON.parse(hOptIn.bridgePayloads[0]);
+    assert.equal(hOptIn.bridgePayloads.length, 4);
+    const savedPayload = JSON.parse(hOptIn.bridgePayloads[3]);
     assert.equal(savedPayload.type, 'saveConfig');
     assert.equal(savedPayload.config.mode, 'auto');
     assert.equal(savedPayload.config.persistDraftBackup, true);
+    assert.equal(savedPayload.config.focusPreset, 'custom');
+    assert.equal(savedPayload.config.focusPrompt, 'keep schema invariants');
 
     // Start compaction job, then call setConfig AND re-inject with SAME buildHash mid-job!
     hOptIn.pressEnter();
@@ -2067,15 +2849,10 @@ describe('4. Generated Renderer node:vm Harness Tests', { concurrency: 6 }, () =
 
   it('Test J (Static security & manifest checks): valid JS, zero unsafe HTML/eval sinks, valid plugin.json < 32 KiB', () => {
     const script = buildRendererScript(DEFAULT_CONFIG, { buildHash: 'static-check' });
-    // Must parse as valid JavaScript
     assert.doesNotThrow(() => new Function(script));
-
-    // Must contain ZERO unsafe HTML or eval sinks
     for (const forbidden of ['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'eval(']) {
       assert.equal(script.includes(forbidden), false, `generated renderer script must not contain ${forbidden}`);
     }
-
-    // Valid plugin.json < 32 KiB
     const manifestPath = join(REPO_ROOT, 'plugin.json');
     const raw = readFileSync(manifestPath, 'utf8');
     assert.ok(Buffer.byteLength(raw, 'utf8') < 32 * 1024, 'plugin.json must be < 32 KiB');
@@ -2087,4 +2864,1517 @@ describe('4. Generated Renderer node:vm Harness Tests', { concurrency: 6 }, () =
     assert.equal(typeof manifest.description, 'string');
     assert.ok(manifest.description.length > 0);
   });
+
+  it('Test K (Pre-submit 80ms tamper guard): refuses to submit if /compact chip is replaced or attachment appears during 80ms wait', async (t) => {
+    let tampered = false;
+    const harness = createRendererHarness({
+      config: { mode: 'auto' },
+      initialUsage: { usedPercent: 75, usedTokens: 350_000, maxTokens: 1_000_000 },
+      initialText: 'Original message before tamper',
+      onLexicalUpdate(lex) {
+        if (!tampered && lex.getText().trim() === '/compact') {
+          tampered = true;
+          // During the 80ms sleep after insert, replace the pill with plain text "/compact"!
+          setTimeout(() => {
+            lex.setText('/compact');
+          }, 20);
+        }
+      },
+    });
+    t.after(() => harness.destroy());
+
+    harness.pressEnter();
+    await waitFor(() => tampered && !harness.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 3000,
+      label: 'tampered chip abort',
+    });
+
+    assert.equal(harness.submissions.length, 0, 'MUST NEVER submit plain-text /compact when pill was tampered during 80ms settle');
+  });
+
+  it('Test L (Attachment safety & non-destructive recovery): aborts on unreadable attachments, rejects same-name object swap, and never clobbers new attachment on Restore', async (t) => {
+    // 1) Throwing getMediaAttachments aborts BEFORE touching composer
+    const hErr = createRendererHarness({
+      config: { mode: 'auto' },
+      initialText: 'Draft with broken media getter',
+    });
+    t.after(() => hErr.destroy());
+    hErr.box.getMediaAttachments = () => { throw new Error('media read error'); };
+    hErr.pressEnter();
+    await waitMs(80);
+    assert.equal(hErr.submissions.length, 0);
+    assert.equal(hErr.lexical.getText(), 'Draft with broken media getter');
+
+    // 2) Same-name distinct object without id/uri fails attachmentsMatch and aborts auto-resend
+    const att1 = { name: 'shot.png' };
+    const att2 = { name: 'shot.png' };
+    const hSwap = createRendererHarness({
+      config: { mode: 'auto', autoResend: true },
+      initialText: 'Message with shot.png',
+      initialAttachments: [att1],
+      onCompactSubmit(rec, api) {
+        api.lexical.clear();
+        api.runningConversations.add(rec.cascadeId);
+        setTimeout(() => {
+          api.setAttachments(rec.cascadeId, [att2]);
+          api.runningConversations.delete(rec.cascadeId);
+          api.setUsage(rec.cascadeId, { usedPercent: 18, usedTokens: 90_000, maxTokens: 1_000_000 });
+        }, 220);
+      },
+    });
+    t.after(() => hSwap.destroy());
+    hSwap.pressEnter();
+    await waitFor(() => hSwap.submissions.length >= 1 && !hSwap.sandbox.__ptModAutoCompact.getState().activeJob, { timeoutMs: 4000 });
+    assert.equal(hSwap.submissions.length, 1, 'must abort resend when a different same-name object is attached');
+    assert.equal(hSwap.box.getMediaAttachments()[0], att2);
+
+    // Clicking persistent backup restore while att2 is present MUST NOT overwrite att2!
+    const backupRestore = hSwap.doc.querySelector('[data-testid="ptmod-auto-compact-backup-restore"]');
+    assert.ok(backupRestore, 'in-memory recovery banner should be mounted');
+    backupRestore.click();
+    assert.equal(hSwap.box.getMediaAttachments()[0], att2, 'safeRestoreSnapshot must refuse to clobber new attachment');
+  });
+
+  it('Test M (Persistent in-memory recovery + A->B->A navigation guard + mid-job autoResend toggle + sendWithModEnter)', async (t) => {
+    // 1) A -> B -> A mid-compaction + autoResend toggled false + modEnter check
+    const harness = createRendererHarness({
+      config: { mode: 'auto', autoResend: true },
+      sendWithModEnter: true,
+      initialCascadeId: 'conv-a',
+      initialText: 'Draft in A',
+      initialAttachments: [{ id: 'a-1', name: 'plan.md' }],
+      onCompactSubmit(rec, api) {
+        api.lexical.clear();
+        api.runningConversations.add(rec.cascadeId);
+        // Quick A -> B -> A switch between 250ms poll ticks!
+        setTimeout(() => {
+          api.switchConversation('conv-b', { text: 'Draft in B' });
+          api.switchConversation('conv-a', { text: '' });
+        }, 40);
+        setTimeout(() => {
+          api.runningConversations.delete(rec.cascadeId);
+          api.setUsage(rec.cascadeId, { usedPercent: 18, usedTokens: 90_000, maxTokens: 1_000_000 });
+        }, 220);
+      },
+    });
+    t.after(() => harness.destroy());
+
+    // Plain Enter with sendWithModEnter=true MUST NOT intercept!
+    const plainEv = harness.pressEnter();
+    assert.equal(plainEv.defaultPrevented, false, 'plain Enter must remain newline when sendWithModEnter=true');
+
+    // Cmd/Ctrl+Enter MUST intercept!
+    const modEv = harness.pressEnter({ metaKey: true });
+    assert.equal(modEv.defaultPrevented, true, 'Cmd+Enter must trigger Mode A when sendWithModEnter=true');
+
+    await waitFor(() => harness.submissions.length >= 1 && !harness.sandbox.__ptModAutoCompact.getState().activeJob, { timeoutMs: 4000 });
+    assert.equal(harness.submissions.length, 1, 'A->B->A navigation must prevent auto-resend');
+
+    // Recovery banner persists in-memory even with persistDraftBackup=false and survives switching to B and back to A without leaking into B!
+    harness.switchConversation('conv-b', { text: 'Draft in B' });
+    const backupInB = harness.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]');
+    assert.equal(backupInB, null, 'A recovery banner must NEVER appear in B');
+
+    harness.switchConversation('conv-a', { text: '' });
+    const backupInA = harness.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]');
+    assert.ok(backupInA, 'A persistent recovery banner must appear on returning to A');
+    const restoreBtn = backupInA.querySelector('[data-testid="ptmod-auto-compact-backup-restore"]');
+    restoreBtn.click();
+    assert.equal(harness.lexical.getText(), 'Draft in A');
+    assert.deepEqual(harness.box.getMediaAttachments(), [{ id: 'a-1', name: 'plan.md' }]);
+  });
+
+  it('Test N (Slash-menu Strategy B fallback): clicks native compact option, appends focusPrompt, and submits', async (t) => {
+    const harness = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, focusPreset: 'writing' },
+      disableBmImportJson: true,
+      enableSlashMenuFallback: true,
+      initialText: 'Paragraph to polish',
+    });
+    t.after(() => harness.destroy());
+
+    harness.pressEnter();
+    await waitFor(() => harness.submissions.length >= 2 && !harness.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 5000,
+      label: 'slash menu fallback completion',
+    });
+
+    assert.equal(harness.submissions[0].isCompactPill, true);
+    assert.equal(harness.submissions[0].text.includes(FOCUS_PRESET_PROMPTS.writing), true);
+    assert.equal(harness.submissions[1].isCompactPill, false);
+    assert.equal(harness.submissions[1].text, 'Paragraph to polish');
+  });
+
+  it('Test O (Install/Uninstall ownership & protected path guards + privacy-scan): blocks shared/Powertools/unrelated dirs', async (t) => {
+    const sandbox = makeTempDir('auto-compact-pkg-guard-');
+    t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+
+    // 1) Install refuses to overwrite non-empty unrelated directory without matching plugin.json
+    const foreignDir = join(sandbox, 'unrelated-folder');
+    mkdtempSync(join(sandbox, 'unrelated-sub-')); // ensure sandbox exists
+    mkdirSafe(foreignDir);
+    writeFileSync(join(foreignDir, 'important.txt'), 'keep me\n', 'utf8');
+    assert.throws(() => installPlugin({ targetDir: foreignDir }), /without matching agy-powertools-mods-auto-compact plugin\.json/);
+
+    // 2) Uninstall refuses to delete explicit foreign directory lacking matching plugin.json
+    await assert.rejects(
+      () => uninstallPlugin({ targetDir: foreignDir, explicitTargetDir: true }),
+      /missing matching agy-powertools-mods-auto-compact plugin\.json/,
+    );
+    assert.equal(existsSync(join(foreignDir, 'important.txt')), true);
+
+    // 3) Install + Uninstall round-trip succeeds on valid target and refuses agy-powertools path
+    const validTarget = join(sandbox, 'agy-powertools-mods-auto-compact');
+    const instRes = installPlugin({ targetDir: validTarget });
+    assert.equal(instRes.manifest.name, 'agy-powertools-mods-auto-compact');
+    assert.equal(existsSync(join(validTarget, 'sidecars', 'auto-compact', 'main.mjs')), true);
+    assert.equal(existsSync(join(validTarget, 'test')), false);
+
+    assert.throws(() => assertSafeRemovalPath(join(sandbox, 'agy-powertools'), { explicit: true }), /agy-powertools/);
+
+    const dataDir = join(sandbox, 'data-custom');
+    mkdirSafe(dataDir);
+    writeFileSync(join(dataDir, 'foreign.db'), 'keep\n', 'utf8');
+    await assert.rejects(
+      () => uninstallPlugin({ targetDir: validTarget, explicitTargetDir: true, dataDir, explicitDataDir: true, purgeData: true }),
+      /unrecognized files/,
+    );
+
+    const validDataDir = join(sandbox, 'plugin_data', 'agy-powertools-mods-auto-compact');
+    mkdirSafe(validDataDir);
+    writeFileSync(join(validDataDir, 'config.json'), '{}\n', 'utf8');
+    const uninstRes = await uninstallPlugin({
+      targetDir: validTarget,
+      explicitTargetDir: true,
+      dataDir: validDataDir,
+      explicitDataDir: true,
+      purgeData: true,
+      env: { ANTIGRAVITY_CDP_PORT_FILE: join(sandbox, 'no-port') },
+    });
+    assert.equal(uninstRes.targetRemoved, true);
+    assert.equal(uninstRes.dataRemoved, true);
+
+    // 4) Repository privacy scan passes with 0 findings
+    const scan = runPrivacyScan();
+    assert.equal(scan.status, 'PASS');
+    assert.equal(scan.findingCount, 0);
+  });
+
+  it('Test P (P0 Context Ring Cross-Conversation & f.alternate Isolation): validates conversationId/cascadeId, scans alternate fibers, ranks by exactCid->stateRev->ringPctDiff->depth, and blocks foreign text fallback', async (t) => {
+    // 1) Stale primary fiber `f` carries foreign `data.conversationId` ('conv-old') with higher stateRev;
+    //    `f.alternate` carries current `data.conversationId` ('conv-cur') and must win.
+    const doc1 = new FakeDocument();
+    const card1 = doc1.createElement('div');
+    card1.className = 'surface-composer-card';
+    const editor1 = doc1.createElement('div');
+    editor1.setAttribute('data-lexical-editor', 'true');
+    editor1.setAttribute('contenteditable', 'true');
+    const ring1 = doc1.createElement('button');
+    ring1.setAttribute('data-testid', 'agy-context-ring-trigger');
+    ring1.textContent = '24%';
+    card1.append(editor1, ring1);
+    doc1.body.appendChild(card1);
+
+    const altCur = {
+      memoizedProps: {
+        data: {
+          conversationId: 'conv-cur',
+          stateRev: 12,
+          contextWindow: { usedPercent: 24, usedTokens: 240_000, maxTokens: 1_000_000, source: 'powertools-fiber' },
+        },
+      },
+      return: null,
+    };
+    const primaryStale = {
+      memoizedProps: {
+        data: {
+          conversationId: 'conv-old',
+          stateRev: 99,
+          contextWindow: { usedPercent: 91, usedTokens: 910_000, maxTokens: 1_000_000, source: 'powertools-fiber' },
+        },
+      },
+      alternate: altCur,
+      return: null,
+    };
+    altCur.alternate = primaryStale; // cyclic alternate link must not hang
+    ring1.__reactFiber$test = primaryStale;
+    editor1.__reactFiber$test = {
+      memoizedProps: { value: { cascadeId: 'conv-cur', inputBoxRef: { current: {} } } },
+      return: null,
+    };
+
+    const u1 = readDomContextUsage(doc1, card1, 'conv-cur');
+    assert.equal(u1.usedPercent, 24);
+    assert.equal(u1.usedTokens, 240_000);
+    assert.equal(u1.source, 'powertools-fiber');
+
+    // Verify buildUnifiedProbeExpression runs the identical f/alternate logic when main script is not yet injected
+    const probeVal1 = vm.runInNewContext(buildUnifiedProbeExpression(), {
+      document: doc1,
+      location: { pathname: '/c/conv-cur', hostname: '127.0.0.1', protocol: 'http:' },
+      __agyNativeAdapter: { composerCascadeId: () => 'conv-cur' },
+    });
+    assert.equal(probeVal1.installed, false);
+    assert.equal(probeVal1.usage.usedPercent, 24);
+    assert.equal(probeVal1.usage.usedTokens, 240_000);
+
+    // 2) `f.return.alternate` holds higher stateRev for SAME conversationId -> higher stateRev wins
+    const parentAlt = {
+      memoizedProps: {
+        data: {
+          conversationId: 'conv-cur',
+          stateRev: 18,
+          contextWindow: { usedPercent: 33, usedTokens: 330_000, maxTokens: 1_000_000 },
+        },
+      },
+      return: null,
+    };
+    const parentPrimary = {
+      memoizedProps: {
+        data: {
+          conversationId: 'conv-cur',
+          stateRev: 7,
+          contextWindow: { usedPercent: 79, usedTokens: 790_000, maxTokens: 1_000_000 },
+        },
+      },
+      alternate: parentAlt,
+      return: null,
+    };
+    parentAlt.alternate = parentPrimary;
+    ring1.__reactFiber$test = { memoizedProps: {}, return: parentPrimary };
+    ring1.textContent = '33%';
+    const u2 = readDomContextUsage(doc1, card1, 'conv-cur');
+    assert.equal(u2.usedPercent, 33);
+    assert.equal(u2.usedTokens, 330_000);
+
+    // 3) Equal stateRev ranks by smallest diff from ring text percentage, then by depth
+    ring1.textContent = '46%';
+    const deeperExact = {
+      memoizedProps: {
+        data: {
+          cascadeId: 'conv-cur',
+          stateRev: 5,
+          contextWindow: { usedPercent: 45.8, usedTokens: 458_000, maxTokens: 1_000_000 },
+        },
+      },
+      return: null,
+    };
+    const shallowWrongPct = {
+      memoizedProps: {
+        data: {
+          conversationId: 'conv-cur',
+          stateRev: 5,
+          contextWindow: { usedPercent: 80, usedTokens: 800_000, maxTokens: 1_000_000 },
+        },
+      },
+      return: deeperExact,
+    };
+    ring1.__reactFiber$test = shallowWrongPct;
+    const u3 = readDomContextUsage(doc1, card1, 'conv-cur');
+    assert.equal(u3.usedPercent, 45.8);
+
+    // Equal diff -> shallower depth wins
+    ring1.__reactFiber$test = {
+      memoizedProps: {
+        data: {
+          conversationId: 'conv-cur',
+          stateRev: 5,
+          contextWindow: { usedPercent: 46, usedTokens: 461_000, maxTokens: 1_000_000 },
+        },
+      },
+      return: {
+        memoizedProps: {
+          data: {
+            conversationId: 'conv-cur',
+            stateRev: 5,
+            contextWindow: { usedPercent: 46, usedTokens: 462_000, maxTokens: 1_000_000 },
+          },
+        },
+        return: null,
+      },
+    };
+    const u3b = readDomContextUsage(doc1, card1, 'conv-cur');
+    assert.equal(u3b.usedTokens, 461_000);
+
+    // 4) Foreign-only fiber forbids BOTH powertools-text AND native-aria fallbacks
+    ring1.textContent = '92%';
+    ring1.__reactFiber$test = {
+      memoizedProps: {
+        data: {
+          conversationId: 'conv-foreign',
+          contextWindow: { usedPercent: 92, usedTokens: 920_000, maxTokens: 1_000_000 },
+        },
+      },
+      return: null,
+    };
+    const nativeBtn = doc1.createElement('button');
+    nativeBtn.setAttribute('data-testid', 'context-usage-indicator');
+    nativeBtn.setAttribute('aria-label', '95% context used');
+    card1.append(nativeBtn);
+
+    const u4 = readDomContextUsage(doc1, card1, 'conv-cur');
+    assert.equal(u4.usedPercent, null);
+    assert.equal(u4.usedTokens, null);
+    assert.equal(u4.source, 'none');
+
+    const probeVal4 = vm.runInNewContext(buildUnifiedProbeExpression(), {
+      document: doc1,
+      location: { pathname: '/c/conv-cur', hostname: '127.0.0.1', protocol: 'http:' },
+      __agyNativeAdapter: { composerCascadeId: () => 'conv-cur' },
+    });
+    assert.equal(probeVal4.usage.usedPercent, null);
+    assert.equal(probeVal4.usage.source, 'none');
+
+    // 5) Full VM harness: stale primary fiber at 95% for conv-old MUST NOT trigger Mode A on conv-cur at 22%
+    const harness = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, percentThreshold: 70 },
+      initialCascadeId: 'conv-cur',
+      initialText: 'Message in cur conv',
+    });
+    t.after(() => harness.destroy());
+    harness.ringBtn.textContent = '22%';
+    harness.ringBtn.__reactFiber$test = {
+      memoizedProps: {
+        data: {
+          conversationId: 'conv-old',
+          stateRev: 40,
+          contextWindow: { usedPercent: 95, usedTokens: 950_000, maxTokens: 1_000_000 },
+        },
+      },
+      alternate: {
+        memoizedProps: {
+          data: {
+            conversationId: 'conv-cur',
+            stateRev: 15,
+            contextWindow: { usedPercent: 22, usedTokens: 220_000, maxTokens: 1_000_000 },
+          },
+        },
+        return: null,
+      },
+      return: null,
+    };
+    const stBefore = harness.sandbox.__ptModAutoCompact.getState();
+    assert.equal(stBefore.usage.usedPercent, 22);
+    const evCur = harness.pressEnter();
+    assert.equal(evCur.defaultPrevented, false, 'Must not trigger compaction from stale foreign primary fiber');
+    assert.equal(harness.submissions.length, 0, 'Pass-through leaves event unprevented with no intercepted compact submission');
+
+    // Now simulate conv-cur itself rising above threshold on alternate fiber -> MUST intercept and compact
+    harness.ringBtn.textContent = '88%';
+    harness.ringBtn.__reactFiber$test.alternate.memoizedProps.data.contextWindow = {
+      usedPercent: 88,
+      usedTokens: 880_000,
+      maxTokens: 1_000_000,
+    };
+    const evCurHigh = harness.pressEnter();
+    assert.equal(evCurHigh.defaultPrevented, true, 'Matching alternate fiber above threshold must trigger compaction');
+    await waitFor(() => harness.submissions.length >= 1, { timeoutMs: 3000, label: 'alternate fiber compact submit' });
+    assert.equal(harness.submissions[0].isCompactPill, true);
+  });
+
+  it('Test Q (runProbe Live Mock CDP Redaction & Installed Gate): redacts focusPrompt/convState by default and sets ok=false when not installed', async (t) => {
+    const tmp = makeTempDir('auto-compact-probe-mock-');
+    t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+    let mockEvalValue = null;
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ Browser: 'Antigravity/1.0 Chrome/130.0.0.0', 'Protocol-Version': '1.3' }));
+        return;
+      }
+      if (req.url === '/json') {
+        const addr = srv.address();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([{
+          id: 'hub-mock-1',
+          type: 'page',
+          title: 'Antigravity - Secret Workspace Title',
+          url: 'http://127.0.0.1:59021/c/conv-secret-id',
+          webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/hub-mock-1`,
+        }]));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    srv.on('upgrade', (req, socket) => {
+      const wsKey = req.headers['sec-websocket-key'];
+      const accept = createHash('sha1').update(`${wsKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      let buf = Buffer.alloc(0);
+      socket.on('data', chunk => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 2) {
+          const op = buf[0] & 0x0f;
+          const masked = (buf[1] & 0x80) !== 0;
+          let len = buf[1] & 0x7f;
+          let off = 2;
+          if (len === 126) {
+            if (buf.length < 4) break;
+            len = buf.readUInt16BE(2);
+            off = 4;
+          }
+          const maskLen = masked ? 4 : 0;
+          if (buf.length < off + maskLen + len) break;
+          const payload = Buffer.alloc(len);
+          if (masked) {
+            const mask = buf.subarray(off, off + 4);
+            for (let i = 0; i < len; i++) payload[i] = buf[off + 4 + i] ^ mask[i % 4];
+          } else {
+            buf.copy(payload, 0, off, off + len);
+          }
+          buf = buf.subarray(off + maskLen + len);
+          if (op === 0x08) {
+            socket.end();
+            break;
+          }
+          if (op === 0x01) {
+            const msg = JSON.parse(payload.toString('utf8'));
+            const reply = JSON.stringify({ id: msg.id, result: { result: { value: mockEvalValue } } });
+            const raw = Buffer.from(reply, 'utf8');
+            let hdr;
+            if (raw.length < 126) {
+              hdr = Buffer.from([0x81, raw.length]);
+            } else {
+              hdr = Buffer.from([0x81, 126, 0, 0]);
+              hdr.writeUInt16BE(raw.length, 2);
+            }
+            socket.write(Buffer.concat([hdr, raw]));
+          }
+        }
+      });
+    });
+
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => srv.close(() => resolve())));
+
+    const port = srv.address().port;
+    const portFile = join(tmp, 'DevToolsActivePort');
+    writeFileSync(portFile, `${port}\n/devtools/browser/mock\n`, 'utf8');
+    const dataDir = join(tmp, 'data');
+    mkdirSafe(dataDir);
+    const env = { ANTIGRAVITY_CDP_PORT_FILE: portFile };
+
+    // 1) Installed + healthy -> non-verbose redacts sensitive fields by allowlist
+    mockEvalValue = {
+      installed: true,
+      version: '1.0.0',
+      pathname: '/c/conv-secret-id?foo=secret',
+      cascadeId: 'conv-secret-id',
+      config: {
+        mode: 'auto',
+        percentThreshold: 80,
+        tokenThreshold: 120000,
+        autoResend: true,
+        persistDraftBackup: false,
+        focusPreset: 'custom',
+        focusPrompt: 'CONFIDENTIAL_FOCUS_STRING_123',
+      },
+      health: { hasCard: true, hasEditor: true, hasBox: true, hasLexical: true, hasBeautifulMention: true, hasContextScopeMention: true },
+      usage: { usedPercent: 44, usedTokens: 88000, maxTokens: 200000, compactedPending: false, source: 'powertools-fiber' },
+      convState: { userPaused: true, compactionsCount: 2, secretNote: 'PRIVATE_CONV_DETAIL' },
+      activeJob: { id: 'j-1', cascadeId: 'conv-secret-id', phase: 'compacting', cancelled: false },
+    };
+
+    const probeInstalled = await runProbe({ dataDir, env, verbose: false });
+    assert.equal(probeInstalled.ok, true);
+    assert.equal(probeInstalled.installed, true);
+    assert.equal(probeInstalled.compatible, true);
+    assert.equal(probeInstalled.targets.length, 1);
+    const p1 = probeInstalled.targets[0];
+    assert.equal(p1.title, undefined);
+    assert.equal(p1.url, undefined);
+    assert.equal(p1.state.cascadeId, '[redacted]');
+    assert.equal(p1.state.pathname, '/c/[redacted]');
+    assert.equal(p1.state.config.focusPreset, 'custom');
+    assert.equal(p1.state.config.focusPrompt, undefined);
+    assert.equal(p1.state.convState.redacted, true);
+    assert.equal(p1.state.convState.userPaused, true);
+    assert.equal(p1.state.convState.secretNote, undefined);
+    assert.equal(p1.state.activeJob.cascadeId, '[redacted]');
+    assert.equal(p1.state.health.hasContextScopeMention, true);
+    assert.equal(JSON.stringify(probeInstalled).includes('CONFIDENTIAL_FOCUS_STRING_123'), false);
+    assert.equal(JSON.stringify(probeInstalled).includes('PRIVATE_CONV_DETAIL'), false);
+    assert.equal(JSON.stringify(probeInstalled).includes('Secret Workspace Title'), false);
+    assert.equal(JSON.stringify(probeInstalled).includes('conv-secret-id'), false);
+
+    // 2) Compatible DOM but script not installed -> ok=false, installed=false, compatible=true
+    mockEvalValue = {
+      installed: false,
+      version: null,
+      pathname: '/c/conv-secret-id',
+      cascadeId: 'conv-secret-id',
+      health: { hasCard: true, hasEditor: true, hasBox: true, hasLexical: true, hasBeautifulMention: true, hasContextScopeMention: true },
+      usage: { usedPercent: 18, usedTokens: 36000, maxTokens: 200000, compactedPending: false, source: 'powertools-fiber' },
+    };
+    const probeUninstalled = await runProbe({ dataDir, env, verbose: false });
+    assert.equal(probeUninstalled.ok, false);
+    assert.equal(probeUninstalled.installed, false);
+    assert.equal(probeUninstalled.compatible, true);
+    assert.equal(probeUninstalled.targets[0].ok, false);
+    assert.equal(probeUninstalled.targets[0].installed, false);
+    assert.equal(probeUninstalled.targets[0].compatible, true);
+  });
+
+  it('Test R (compactedPending Unlock + Dirty-Safe Restore + 180ms Settle): exits Phase 3 on post-compact-estimate, restores plain text via setComposerLines, preserves @ rich node via setEditorState+update, and waits 180ms before submit', async (t) => {
+    // Part 1: Plain-text draft with persistent compactedPending=true ("post-compact-estimate")
+    let restoredAtMs = 0;
+    let resendAtMs = 0;
+    let setEditorStateCountDuringRestore = 0;
+    let trackingRestore = false;
+
+    const hPlain = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, postIdleMetricWaitMs: 3000 },
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000, compactedPending: false },
+      initialText: 'Plain text needs dirtyLeaves sync',
+      onCompactSubmit(rec, api) {
+        api.lexical.clear();
+        api.runningConversations.add(rec.cascadeId);
+        trackingRestore = true;
+        setTimeout(() => {
+          api.runningConversations.delete(rec.cascadeId);
+          // Host stays in post-compact-estimate until next user turn!
+          api.setUsage(rec.cascadeId, {
+            usedPercent: 18,
+            usedTokens: 90_000,
+            maxTokens: 1_000_000,
+            compactedPending: true,
+            source: 'post-compact-estimate',
+          });
+        }, 180);
+      },
+      onLexicalUpdate(lex) {
+        if (trackingRestore && lex.getText() === 'Plain text needs dirtyLeaves sync' && !restoredAtMs) {
+          restoredAtMs = Date.now();
+        }
+      },
+      onMessageSubmit(rec, api) {
+        resendAtMs = Date.now();
+        api.lexical.clear();
+      },
+    });
+    t.after(() => hPlain.destroy());
+
+    const origSetState = hPlain.lexical.setEditorState.bind(hPlain.lexical);
+    hPlain.lexical.setEditorState = st => {
+      if (trackingRestore) setEditorStateCountDuringRestore += 1;
+      return origSetState(st);
+    };
+
+    const tStart = Date.now();
+    hPlain.pressEnter();
+    await waitFor(() => hPlain.submissions.length >= 2 && !hPlain.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 4000,
+      label: 'compactedPending unlock completion',
+    });
+
+    assert.equal(hPlain.submissions.length, 2);
+    assert.equal(hPlain.submissions[1].text, 'Plain text needs dirtyLeaves sync');
+    assert.equal(setEditorStateCountDuringRestore, 0, 'Plain text restore MUST use setComposerLines, not setEditorState');
+    assert.ok(restoredAtMs > 0 && resendAtMs - restoredAtMs >= 165, `Expected >=180ms pre-resend debounce settle, got ${resendAtMs - restoredAtMs}ms`);
+    assert.ok(Date.now() - tStart < 2600, 'Phase 3 must break immediately once post-compact-estimate qualifies as dropped');
+
+    // Part 2: Rich @mention draft uses setEditorState + follow-up selection le.update()
+    let richPhase = false;
+    let richSetEditorStateCount = 0;
+    let richFollowupUpdateCount = 0;
+    const hRich = createRendererHarness({
+      config: { mode: 'auto', autoResend: true },
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 },
+      initialText: '',
+      onCompactSubmit(rec, api) {
+        api.lexical.clear();
+        api.runningConversations.add(rec.cascadeId);
+        richPhase = true;
+        setTimeout(() => {
+          api.runningConversations.delete(rec.cascadeId);
+          api.setUsage(rec.cascadeId, { usedPercent: 18, usedTokens: 90_000, maxTokens: 1_000_000, compactedPending: true });
+        }, 180);
+      },
+    });
+    t.after(() => hRich.destroy());
+
+    // Populate composer with a rich '@' beautifulMention node + trailing text
+    const origRichSet = hRich.lexical.setEditorState.bind(hRich.lexical);
+    const origRichUpd = hRich.lexical.update.bind(hRich.lexical);
+    hRich.lexical.setEditorState = st => {
+      if (richPhase) richSetEditorStateCount += 1;
+      return origRichSet(st);
+    };
+    hRich.lexical.update = fn => {
+      if (richPhase && richSetEditorStateCount > 0) richFollowupUpdateCount += 1;
+      return origRichUpd(fn);
+    };
+
+    const P = hRich.lexical._nodes.get('paragraph').klass;
+    const T = hRich.lexical._nodes.get('text').klass;
+    const BM = hRich.lexical._nodes.get('beautifulMention').klass;
+    hRich.lexical.update(() => {
+      const st = hRich.lexical.getEditorState();
+      const root = st._nodeMap.get('root');
+      root.clear();
+      const p = new P();
+      p.append(new BM('@', 'auth.ts', { file: 'src/auth.ts' }), new T(' check token flow'));
+      root.append(p);
+    });
+
+    hRich.pressEnter();
+    await waitFor(() => hRich.submissions.length >= 2 && !hRich.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 4000,
+      label: 'rich @mention restore + resend',
+    });
+
+    assert.equal(richSetEditorStateCount, 1, 'Rich @mention restore must call setEditorState once');
+    assert.ok(richFollowupUpdateCount >= 1, 'Rich @mention restore must follow up with selection le.update()');
+    assert.equal(hRich.submissions[1].text, '@auth.ts check token flow');
+    assert.ok(hRich.submissions[1].flatNodes.some(n => n.type === 'beautifulMention' && n.trigger === '@' && n.value === 'auth.ts'));
+  });
+
+  it('Test S (Zero-Loss pendingRestoresByCascade Auto-Backfill & Persistent Bar + Phase 2 4.5s No-Busy Guard)', async (t) => {
+    // Part 1: Auto-backfill on return to empty composer while keeping persistent recovery banner + non-clobber on occupied box
+    const hRec = createRendererHarness({
+      config: { mode: 'auto', autoResend: true },
+      initialCascadeId: 'conv-a',
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 },
+      initialText: 'Keep me in queue A',
+      initialAttachments: [{ id: 'q-1', name: 'trace.log' }],
+      onCompactSubmit(rec, api) {
+        api.lexical.clear();
+        api.runningConversations.add(rec.cascadeId);
+        setTimeout(() => {
+          api.runningConversations.delete(rec.cascadeId);
+          api.setUsage(rec.cascadeId, { usedPercent: 18, usedTokens: 90_000, maxTokens: 1_000_000 });
+        }, 200);
+      },
+    });
+    t.after(() => hRec.destroy());
+
+    hRec.pressEnter();
+    await waitFor(() => hRec.submissions.length === 1 && hRec.runningConversations.has('conv-a'), { timeoutMs: 2500 });
+    hRec.switchConversation('conv-b', { text: 'Working in B' });
+    await waitFor(() => !hRec.runningConversations.has('conv-a') && hRec.sandbox.__ptModAutoCompact.getState().activeJobsCount === 0, {
+      timeoutMs: 4000,
+      label: 'conv-a background job finishes after switching to B',
+    });
+    assert.equal(hRec.lexical.getText(), 'Working in B');
+
+    // Return to A while A has temporary occupied text -> must NOT overwrite occupied text, yet mounts persistent banner
+    hRec.switchConversation('conv-a', { text: 'Temporary text blocking backfill' });
+    assert.equal(hRec.lexical.getText(), 'Temporary text blocking backfill');
+    assert.ok(hRec.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]'), 'Persistent bar must appear in occupied A');
+
+    // Clear composer via B -> empty A round-trip -> auto-backfills Draft + attachment AND retains persistent bar!
+    hRec.switchConversation('conv-b', { text: 'Working in B' });
+    hRec.switchConversation('conv-a', { text: '' });
+    assert.equal(hRec.lexical.getText(), 'Keep me in queue A', 'Returning to empty A composer must auto-backfill draft');
+    assert.deepEqual(hRec.box.getMediaAttachments(), [{ id: 'q-1', name: 'trace.log' }]);
+    const persistentBar = hRec.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]');
+    assert.ok(persistentBar, 'Persistent recovery bar must stay mounted after auto-backfill');
+
+    // Explicit Discard removes the persistent bar cleanly
+    persistentBar.querySelector('[data-testid="ptmod-auto-compact-backup-discard"]').click();
+    assert.equal(hRec.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]'), null);
+
+    // Part 2: Phase 2 anti-early-settle when `busy` is NEVER observed:
+    // idleSettleMs is 300ms, usage does not drop until 2100ms after submit (900ms into Phase 2).
+    // Without the guard, Phase 2 would settle at ~300ms and fail with no-compaction-signal!
+    // With the guard, Phase 2 waits until significant drop at 2100ms (<4.5s) and auto-resends cleanly.
+    const hDropWait = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, idleSettleMs: 300, postIdleMetricWaitMs: 500 },
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 },
+      initialText: 'Needs anti-early-settle wait',
+      onCompactSubmit(rec, api) {
+        api.lexical.clear(); // No runningConversations.add -> sawBusy remains FALSE!
+        setTimeout(() => {
+          api.setUsage(rec.cascadeId, { usedPercent: 20, usedTokens: 80_000, maxTokens: 1_000_000, compactedPending: true });
+        }, 2100);
+      },
+    });
+    t.after(() => hDropWait.destroy());
+    hDropWait.pressEnter();
+    await waitFor(() => hDropWait.submissions.length >= 2 && !hDropWait.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 6500,
+      label: 'Phase 2 waits past idleSettleMs until significant drop when sawBusy=false',
+    });
+    assert.equal(hDropWait.submissions.length, 2);
+    assert.equal(hDropWait.submissions[1].text, 'Needs anti-early-settle wait');
+
+    // Part 3: Phase 2 waits at least 4.5s when neither busy nor usage drop occurs!
+    const hMin45 = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, idleSettleMs: 300, postIdleMetricWaitMs: 500 },
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 },
+      initialText: 'Must wait 4.5s before settling',
+      onCompactSubmit(_rec, api) {
+        api.lexical.clear(); // sawBusy=false, no drop ever arrives
+      },
+    });
+    t.after(() => hMin45.destroy());
+    const startNoBusyMs = Date.now();
+    hMin45.pressEnter();
+    await waitFor(() => !hMin45.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 9500,
+      label: 'Phase 2 4.5s no-busy floor',
+    });
+    const elapsedNoBusy = Date.now() - startNoBusyMs;
+    // Phase 1 clear (1.6s) + Phase 2 floor (4.5s) + Phase 3 (0.5s) >= 6.4s
+    assert.ok(elapsedNoBusy >= 6200, `Expected Phase 1 + Phase 2 4.5s floor >= 6200ms, got ${elapsedNoBusy}ms`);
+    assert.equal(hMin45.lexical.getText(), 'Must wait 4.5s before settling');
+    assert.ok(hMin45.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]'), 'Draft remains in pendingRestoresByCascade after unconfirmed compaction');
+  });
+
+  it('Test T (Context Usage Alignment, compactedPending Non-Pollution & Plan-Execute Orchestrator Promotion)', async (t) => {
+    // 1) matchesModelTriggerLabel boundary & case checks
+    assert.equal(matchesModelTriggerLabel('Claude Opus 4.6 (Thinking)', { shortName: 'Opus 4.6', fullName: 'Claude Opus 4.6 (Thinking)' }), true);
+    assert.equal(matchesModelTriggerLabel('Current: Claude Opus 4.6', { fullName: 'Claude Opus 4.6 (Thinking)' }), true);
+    assert.equal(matchesModelTriggerLabel('GPT-4o', { shortName: 'GPT-4', fullName: 'GPT-4' }), false);
+    assert.equal(matchesModelTriggerLabel('Claude Sonnet 4.6', { shortName: 'Opus 4.6', fullName: 'Claude Opus 4.6 (Thinking)' }), false);
+
+    // 2) !compactedPending alignment: 58.1% / 297k + est 301k + native aria 60% -> 60% / 301k
+    const doc = new FakeDocument();
+    const card = doc.createElement('div');
+    card.className = 'surface-composer-card';
+    const editor = doc.createElement('div');
+    editor.setAttribute('data-lexical-editor', 'true');
+    editor.setAttribute('contenteditable', 'true');
+    const ring = doc.createElement('button');
+    ring.setAttribute('data-testid', 'agy-context-ring-trigger');
+    ring.textContent = '58.1%';
+    const nativeBtn = doc.createElement('button');
+    nativeBtn.setAttribute('data-testid', 'context-usage-indicator');
+    nativeBtn.setAttribute('aria-label', '60% context used');
+    card.append(editor, ring, nativeBtn);
+    doc.body.appendChild(card);
+
+    let fiberCw = {
+      usedPercent: 58.1,
+      usedTokens: 297_000,
+      maxTokens: 1_000_000,
+      estimatedUsedTokens: 301_000,
+      compactedPending: false,
+      source: 'powertools-fiber',
+    };
+    ring.__reactFiber$test = {
+      get memoizedProps() {
+        return { data: { conversationId: 'conv-align', stateRev: 10, contextWindow: fiberCw } };
+      },
+      return: null,
+    };
+    editor.__reactFiber$test = {
+      memoizedProps: { value: { cascadeId: 'conv-align', inputBoxRef: { current: {} } } },
+      return: null,
+    };
+
+    const aligned = readDomContextUsage(doc, card, 'conv-align');
+    assert.equal(aligned.usedPercent, 60);
+    assert.equal(aligned.usedTokens, 301_000);
+    assert.equal(aligned.compactedPending, false);
+    const probeAligned = vm.runInNewContext(buildUnifiedProbeExpression(), {
+      document: doc,
+      location: { pathname: '/c/conv-align', hostname: '127.0.0.1', protocol: 'http:' },
+      __agyNativeAdapter: { composerCascadeId: () => 'conv-align' },
+    });
+    assert.equal(probeAligned.usage.usedPercent, 60);
+    assert.equal(probeAligned.usage.usedTokens, 301_000);
+
+    // Ignoring "compacted" aria-label even when !compactedPending
+    nativeBtn.setAttribute('aria-label', '95% compacted');
+    const ignoreCompactedAria = readDomContextUsage(doc, card, 'conv-align');
+    assert.equal(ignoreCompactedAria.usedPercent, 58.1);
+    assert.equal(ignoreCompactedAria.usedTokens, 301_000);
+
+    // 3) compactedPending === true MUST NOT merge estimatedUsedTokens, nativeAria, or models[]
+    nativeBtn.setAttribute('aria-label', '84% context used');
+    fiberCw = {
+      usedPercent: 18,
+      usedTokens: 90_000,
+      maxTokens: 1_000_000,
+      estimatedUsedTokens: 450_000,
+      compactedPending: true,
+      hasOrchestrator: true,
+      models: [
+        { role: 'execution', isCurrent: true, maxTokens: 1_000_000, usedPercent: 18, usedTokens: 90_000 },
+        { role: 'planner', shortName: 'Opus 4.6', compactions: 1, maxTokens: 1_000_000, usedPercent: 86, usedTokens: 860_000 },
+      ],
+      source: 'post-compact-estimate',
+    };
+    const pendingSafe = readDomContextUsage(doc, card, 'conv-align');
+    assert.equal(pendingSafe.compactedPending, true);
+    assert.equal(pendingSafe.usedPercent, 18);
+    assert.equal(pendingSafe.usedTokens, 90_000);
+    const probePendingSafe = vm.runInNewContext(buildUnifiedProbeExpression(), {
+      document: doc,
+      location: { pathname: '/c/conv-align', hostname: '127.0.0.1', protocol: 'http:' },
+      __agyNativeAdapter: { composerCascadeId: () => 'conv-align' },
+    });
+    assert.equal(probePendingSafe.usage.usedPercent, 18);
+    assert.equal(probePendingSafe.usage.usedTokens, 90_000);
+
+    // 4) Plan-Execute hasOrchestrator:
+    // 4a) isCurrent === 'planner' MUST NOT pull other models[]
+    nativeBtn.setAttribute('aria-label', '22% context used');
+    fiberCw = {
+      usedPercent: 22,
+      usedTokens: 220_000,
+      maxTokens: 1_000_000,
+      compactedPending: false,
+      hasOrchestrator: true,
+      models: [
+        { role: 'planner', isCurrent: true, shortName: 'Sonnet 4.6', maxTokens: 1_000_000, usedPercent: 22, usedTokens: 220_000 },
+        { role: 'planner', isCurrent: false, shortName: 'Opus 4.6', compactions: 3, maxTokens: 1_000_000, usedPercent: 91, usedTokens: 910_000 },
+      ],
+    };
+    const plannerCurrent = readDomContextUsage(doc, card, 'conv-align');
+    assert.equal(plannerCurrent.usedPercent, 22);
+    assert.equal(plannerCurrent.usedTokens, 220_000);
+
+    // 4b) isCurrent === 'execution' narrows via model-selector-trigger -> max compactions -> maxTokens match
+    const modelTrigger = doc.createElement('button');
+    modelTrigger.setAttribute('data-testid', 'model-selector-trigger');
+    modelTrigger.textContent = 'Claude Opus 4.6';
+    modelTrigger.setAttribute('aria-label', 'Model: Claude Opus 4.6 (Thinking)');
+    card.appendChild(modelTrigger);
+
+    fiberCw = {
+      usedPercent: 14,
+      usedTokens: 140_000,
+      maxTokens: null,
+      compactedPending: false,
+      hasOrchestrator: true,
+      models: [
+        { role: 'execution', isCurrent: true, shortName: 'Flash', maxTokens: 1_000_000, usedPercent: 14, usedTokens: 140_000 },
+        { role: 'planner', shortName: 'Sonnet 4.6', fullName: 'Claude Sonnet 4.6', compactions: 5, maxTokens: 1_000_000, usedPercent: 93, usedTokens: 930_000 },
+        { role: 'planner', shortName: 'Opus 4.6', fullName: 'Claude Opus 4.6 (Thinking)', compactions: 1, maxTokens: 1_000_000, usedPercent: 89, usedTokens: 890_000 },
+        { role: 'planner', shortName: 'Opus 4.6', fullName: 'Claude Opus 4.6 (Thinking)', compactions: 2, maxTokens: 200_000, usedPercent: 72, usedTokens: 144_000 },
+        { role: 'planner', shortName: 'Opus 4.6', fullName: 'Claude Opus 4.6 (Thinking)', compactions: 2, maxTokens: 1_000_000, usedPercent: 65, usedTokens: 650_000 },
+      ],
+    };
+    const promoted = readDomContextUsage(doc, card, 'conv-align');
+    assert.equal(promoted.usedPercent, 65);
+    assert.equal(promoted.usedTokens, 650_000);
+    assert.equal(promoted.maxTokens, 1_000_000);
+
+    const probePromoted = vm.runInNewContext(buildUnifiedProbeExpression(), {
+      document: doc,
+      location: { pathname: '/c/conv-align', hostname: '127.0.0.1', protocol: 'http:' },
+      __agyNativeAdapter: { composerCascadeId: () => 'conv-align' },
+    });
+    assert.equal(probePromoted.usage.usedPercent, 65);
+    assert.equal(probePromoted.usage.usedTokens, 650_000);
+    assert.equal(probePromoted.usage.maxTokens, 1_000_000);
+
+    // 5) P1-5: Sibling card's 95% indicator and model-selector-trigger MUST NOT pollute current card's 22% usage
+    const siblingCard = doc.createElement('div');
+    siblingCard.className = 'surface-composer-card';
+    const siblingNative = doc.createElement('button');
+    siblingNative.setAttribute('data-testid', 'context-usage-indicator');
+    siblingNative.setAttribute('aria-label', '95% context used');
+    const siblingModelBtn = doc.createElement('button');
+    siblingModelBtn.setAttribute('data-testid', 'model-selector-trigger');
+    siblingModelBtn.textContent = 'Claude Sonnet 4.6';
+    siblingCard.append(siblingNative, siblingModelBtn);
+    doc.body.appendChild(siblingCard);
+
+    nativeBtn.remove();
+    modelTrigger.remove();
+    fiberCw = {
+      usedPercent: 22,
+      usedTokens: 220_000,
+      maxTokens: 1_000_000,
+      compactedPending: false,
+      hasOrchestrator: true,
+      models: [
+        { role: 'execution', isCurrent: true, shortName: 'Flash', maxTokens: 1_000_000, usedPercent: 22, usedTokens: 220_000 },
+        { role: 'planner', shortName: 'Sonnet 4.6', fullName: 'Claude Sonnet 4.6', compactions: 0, maxTokens: 1_000_000, usedPercent: 90, usedTokens: 900_000 },
+        { role: 'planner', shortName: 'Opus 4.6', fullName: 'Claude Opus 4.6', compactions: 2, maxTokens: 1_000_000, usedPercent: 30, usedTokens: 300_000 },
+      ],
+    };
+    const scopedToCard = readDomContextUsage(doc, card, 'conv-align');
+    assert.equal(scopedToCard.usedPercent, 30, 'Must not pick 95% native indicator or Sonnet 4.6 selector from sibling card');
+    assert.equal(scopedToCard.usedTokens, 300_000);
+  });
+
+  it('Test U (Antigravity v2.38.0 contextScopeItemMention [/compact](slashCommand;compact), Enum 1, Rejection & Manual Pass-Through)', async (t) => {
+    // 1) Happy path with Antigravity v2.38.0 contextScopeItemMention getTextContent() === '[/compact](slashCommand;compact)' and focusPreset='coding'
+    const hScope = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, focusPreset: 'coding' },
+      enableContextScopeMention: true,
+      contextScopeText: '[/compact](slashCommand;compact)',
+      initialUsage: { usedPercent: 75, usedTokens: 350_000, maxTokens: 1_000_000 },
+      initialText: 'Context scope prompt',
+    });
+    t.after(() => hScope.destroy());
+
+    assert.equal(hScope.sandbox.__ptModAutoCompact.getState().health.hasContextScopeMention, true);
+    hScope.pressEnter();
+    await waitFor(() => hScope.submissions.length >= 2 && !hScope.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 4000,
+      label: '[/compact](slashCommand;compact) auto-compact + resend',
+    });
+    assert.equal(hScope.submissions[0].isCompactPill, true);
+    assert.equal(hScope.submissions[0].mentionNode.type, 'contextScopeItemMention');
+    assert.equal(hScope.submissions[0].mentionNode.trigger, '@');
+    assert.equal(hScope.submissions[0].mentionNode.value, 'contextScopeItemMention');
+    assert.equal(hScope.submissions[0].mentionNode.data.mentionText, 'compact');
+    const scopePayload = JSON.parse(hScope.submissions[0].mentionNode.data.data);
+    assert.equal(scopePayload.slashCommand.info.name, 'compact');
+    assert.equal(scopePayload.slashCommand.info.type, 'SLASH_COMMAND_TYPE_SYSTEM');
+    assert.equal(hScope.submissions[0].text.startsWith('[/compact](slashCommand;compact) '), true);
+    assert.equal(hScope.submissions[0].text.includes(FOCUS_PRESET_PROMPTS.coding), true);
+    assert.equal(hScope.submissions[1].text, 'Context scope prompt');
+
+    // Empty focusPrompt with '[/compact](slashCommand;compact)' also succeeds, and manual '[swarm](slashCommand;swarm)' passes through unintercepted!
+    hScope.setUsage('conv-a', { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 });
+    hScope.sandbox.__ptModAutoCompact.setConfig({ ...hScope.sandbox.__ptModAutoCompact.config, focusPreset: 'none' });
+    hScope.lexical.setText('[swarm](slashCommand;swarm)');
+    const swarmEv = hScope.pressEnter();
+    assert.equal(swarmEv.defaultPrevented, false, 'Manual v2.38.0 slash command chip must pass through unintercepted');
+    assert.equal(hScope.submissions.length, 2);
+
+    // Empty focus with [/compact](slashCommand;compact) + numeric proto3 enum info.type === 1
+    const hEnum1 = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, focusPreset: 'none' },
+      enableContextScopeMention: true,
+      contextScopeText: '[/compact](slashCommand;compact)',
+      initialUsage: { usedPercent: 75, usedTokens: 350_000, maxTokens: 1_000_000 },
+      initialText: 'Numeric enum 1 draft',
+    });
+    t.after(() => hEnum1.destroy());
+    const OrigCsm = hEnum1.lexical._nodes.get('contextScopeItemMention').klass;
+    hEnum1.lexical._nodes.set('contextScopeItemMention', {
+      klass: class extends OrigCsm {
+        static importJSON(json) {
+          const parsed = JSON.parse(String(json?.data?.data || '{}'));
+          parsed.slashCommand.info.type = 1;
+          return OrigCsm.importJSON({
+            ...json,
+            data: { ...json.data, data: JSON.stringify(parsed) },
+          });
+        }
+      },
+    });
+    hEnum1.pressEnter();
+    await waitFor(() => hEnum1.submissions.length >= 2 && !hEnum1.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 4000,
+      label: 'numeric proto3 enum type===1 auto-compact + resend',
+    });
+    assert.equal(JSON.parse(hEnum1.submissions[0].mentionNode.data.data).slashCommand.info.type, 1);
+    assert.equal(hEnum1.submissions[1].text, 'Numeric enum 1 draft');
+
+    // Verify both uninstalled and installed buildUnifiedProbeExpression report hasContextScopeMention=true
+    const probeUninstalledScope = vm.runInNewContext(buildUnifiedProbeExpression(), {
+      document: hScope.doc,
+      location: { pathname: '/c/conv-a', hostname: '127.0.0.1', protocol: 'http:' },
+      __agyNativeAdapter: { composerCascadeId: () => 'conv-a' },
+    });
+    assert.equal(probeUninstalledScope.installed, false);
+    assert.equal(probeUninstalledScope.health.hasContextScopeMention, true);
+    const probeInstalledScope = vm.runInContext(buildUnifiedProbeExpression(), hScope.ctx);
+    assert.equal(probeInstalledScope.installed, true);
+    assert.equal(probeInstalledScope.health.hasContextScopeMention, true);
+
+    // 1b) Leftover '[/compact](slashCommand;compact)' is safely replaced by original draft on abort/cancel
+    const hLeftover = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, focusPreset: 'writing' },
+      enableContextScopeMention: true,
+      contextScopeText: '[/compact](slashCommand;compact)',
+      initialUsage: { usedPercent: 75, usedTokens: 350_000, maxTokens: 1_000_000 },
+      initialText: 'Restore over leftover [/compact] chip',
+      onCompactSubmit(rec, api) {
+        // Leave [/compact](slashCommand;compact) + focus in composer and fail to transition busy -> start-timeout restores draft over leftover!
+      },
+    });
+    t.after(() => hLeftover.destroy());
+    hLeftover.pressEnter();
+    await waitFor(() => !hLeftover.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 4000,
+      label: 'leftover [/compact](slashCommand;compact) restored on start-timeout',
+    });
+    assert.equal(hLeftover.lexical.getText(), 'Restore over leftover [/compact] chip');
+
+    // 2) Broken '@contextScopeItemMention' fallback text is REJECTED and falls back to beautifulMention
+    const hFallback = createRendererHarness({
+      config: { mode: 'auto', autoResend: true },
+      enableContextScopeMention: true,
+      contextScopeText: '@contextScopeItemMention',
+      initialUsage: { usedPercent: 75, usedTokens: 350_000, maxTokens: 1_000_000 },
+      initialText: 'Fallback to beautifulMention',
+    });
+    t.after(() => hFallback.destroy());
+    hFallback.pressEnter();
+    await waitFor(() => hFallback.submissions.length >= 2 && !hFallback.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 4000,
+      label: 'reject @contextScopeItemMention and fall back to beautifulMention',
+    });
+    assert.equal(hFallback.submissions[0].mentionNode.type, 'beautifulMention');
+    assert.equal(hFallback.submissions[1].text, 'Fallback to beautifulMention');
+
+    // 3) Broken '@contextScopeItemMention' with NO beautifulMention & NO slash menu aborts cleanly with draft intact
+    const hReject = createRendererHarness({
+      config: { mode: 'auto', autoResend: true },
+      enableContextScopeMention: true,
+      contextScopeText: '@contextScopeItemMention',
+      disableBmImportJson: true,
+      initialUsage: { usedPercent: 75, usedTokens: 350_000, maxTokens: 1_000_000 },
+      initialText: 'Never send broken fallback',
+    });
+    t.after(() => hReject.destroy());
+    hReject.pressEnter();
+    await waitFor(() => !hReject.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 3000,
+      label: 'broken @contextScopeItemMention aborts cleanly',
+    });
+    assert.equal(hReject.submissions.length, 0);
+    assert.equal(hReject.lexical.getText(), 'Never send broken fallback');
+  });
+
+  it('Test V (P1-1 Manual Submit Guard, pendingRestoresByCascade TTL Expiry & syncNavigationState Guard)', async (t) => {
+    let fakeNow = 1_700_000_000_000;
+    const h = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, persistDraftBackup: true },
+      initialCascadeId: 'conv-a',
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 },
+      initialText: 'Draft to cancel and send manually',
+      nowFn: () => fakeNow,
+      onCompactSubmit(rec, api) {
+        api.lexical.clear();
+        api.runningConversations.add(rec.cascadeId);
+        // Cancel immediately after submit starts so markRecovery('cancelled', { autoBackfilled: true }) runs
+        setTimeout(() => {
+          const cancelBtn = api.doc.querySelector('[data-testid="ptmod-auto-compact-cancel"]');
+          cancelBtn?.click();
+          setTimeout(() => {
+            api.runningConversations.delete(rec.cascadeId);
+            api.setUsage(rec.cascadeId, { usedPercent: 18, usedTokens: 90_000, maxTokens: 1_000_000 });
+          }, 80);
+        }, 60);
+      },
+    });
+    t.after(() => h.destroy());
+
+    h.pressEnter();
+    await waitFor(() => h.sandbox.__ptModAutoCompact.getState().pendingRestoreCount === 1 && !h.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 4000,
+      label: 'cancelled job queues pendingRestore with autoBackfilled=true',
+    });
+    assert.equal(h.lexical.getText(), 'Draft to cancel and send manually');
+    assert.ok(h.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]'));
+
+    // Switching A -> B -> empty A MUST NOT reset autoBackfilled=false for reason='cancelled' (so empty A stays empty!)
+    h.switchConversation('conv-b', { text: 'In conv B' });
+    h.switchConversation('conv-a', { text: '' });
+    assert.equal(h.lexical.getText(), '', 'autoBackfilled must remain true for cancelled reason so returning does not re-fill');
+
+    // P1-1: Empty + busy WITHOUT manualSubmitSeenAt MUST NOT delete pendingRestoresByCascade!
+    h.runningConversations.add('conv-a');
+    h.sandbox.__ptModAutoCompact.setConfig(h.sandbox.__ptModAutoCompact.config);
+    assert.equal(h.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1, 'must keep draft if busy occurred without manual submit');
+    assert.ok(h.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]'));
+
+    // Now simulate user manually pressing Enter on the backfilled draft (even in mode='off'!), clearing composer + busy -> auto-clears!
+    h.runningConversations.delete('conv-a');
+    h.lexical.setText('Draft to cancel and send manually');
+    h.sandbox.__ptModAutoCompact.setConfig({ ...h.sandbox.__ptModAutoCompact.config, mode: 'off' });
+    const offSendEv = h.pressEnter();
+    assert.equal(offSendEv.defaultPrevented, false, 'mode=off must never preventDefault');
+    h.lexical.clear();
+    h.runningConversations.add('conv-a');
+    h.sandbox.__ptModAutoCompact.setConfig(h.sandbox.__ptModAutoCompact.config);
+    assert.equal(h.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 0);
+    assert.equal(h.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]'), null);
+    assert.equal(h.storage.getItem('ptmod:auto-compact:draft:conv-a'), null);
+
+    // Part 2: pendingRestoresByCascade entries older than DRAFT_TTL_MS (10 min) are pruned on syncBadgeAndBackup
+    fakeNow += 10_000; // Advance past 5s cooldownMs in FAST_VM_CONFIG
+    h.runningConversations.delete('conv-a');
+    h.sandbox.__ptModAutoCompact.setConfig({ ...h.sandbox.__ptModAutoCompact.config, mode: 'auto' });
+    h.setUsage('conv-a', { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 });
+    h.lexical.setText('TTL expired draft');
+    h.pressEnter();
+    await waitFor(() => h.sandbox.__ptModAutoCompact.getState().pendingRestoreCount === 1 && !h.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 4000,
+      label: 'second cancelled job populates pendingRestoresByCascade',
+    });
+
+    fakeNow += (10 * 60 * 1000) + 1000;
+    h.sandbox.__ptModAutoCompact.setConfig(h.sandbox.__ptModAutoCompact.config);
+    assert.equal(h.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 0);
+    assert.equal(h.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]'), null);
+  });
+
+  it('Test W (P1-2 Async Submit Rejection, P1-3 Cross-buildHash Handoff & P1-4 Typing Abort During Insert)', async (t) => {
+    // 1) P1-2: Async box.submit() promise rejection after immediate composer clear must NOT confirm sent
+    const hRej = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, sendReceiptTimeoutMs: 400 },
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 },
+      initialText: 'Async submit reject test',
+      onMessageSubmit(_rec, api) {
+        api.lexical.clear(); // immediateCleared === true
+        return new Promise((_, reject) => setTimeout(() => reject(new Error('host submit failed')), 45));
+      },
+    });
+    t.after(() => hRej.destroy());
+    hRej.pressEnter();
+    await waitFor(() => hRej.submissions.length >= 2 && !hRej.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 4000,
+      label: 'P1-2 async submit rejection completes',
+    });
+    assert.equal(hRej.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1);
+    assert.ok(hRej.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]'));
+
+    // 2) P1-3: Cross-buildHash upgrade handoff preserves pendingRestoresByCascade, while dispose({ preserveRecovery: false }) clears
+    hRej.reInject({ mode: 'auto', autoResend: true }, 'upgrade-hash-v2');
+    assert.equal(hRej.sandbox.__ptModAutoCompact.buildHash, 'upgrade-hash-v2');
+    assert.equal(hRej.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1, 'upgrade handoff must preserve recovery entries');
+    assert.ok(hRej.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]'));
+
+    hRej.sandbox.__ptModAutoCompact.dispose({ restoreDraft: false, preserveRecovery: false });
+    assert.equal(hRej.sandbox.__ptModAutoCompactHandoff, undefined);
+    hRej.reInject({ mode: 'auto', autoResend: true }, 'upgrade-hash-v3');
+    assert.equal(hRej.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 0);
+
+    // 3) P1-4: Typing during Strategy A 60ms wait aborts cleanly without clearing editor or falling back to Strategy B
+    let typedDuringWait = false;
+    const hTypeAbort = createRendererHarness({
+      config: { mode: 'auto', autoResend: true },
+      enableContextScopeMention: true,
+      contextScopeText: '[/compact](slashCommand;compact)',
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 },
+      initialText: 'Original before typing',
+      onLexicalUpdate(lex) {
+        if (!typedDuringWait && lex.getText() === '[/compact](slashCommand;compact)') {
+          typedDuringWait = true;
+          setTimeout(() => {
+            hTypeAbort.pressEnter({ key: 'x', code: 'KeyX', keyCode: 88 });
+            lex.setText('User kept typing here');
+          }, 15);
+        }
+      },
+    });
+    t.after(() => hTypeAbort.destroy());
+
+    hTypeAbort.pressEnter();
+    await waitFor(() => typedDuringWait && !hTypeAbort.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 3000,
+      label: 'P1-4 user typing abort during Strategy A wait',
+    });
+    assert.equal(hTypeAbort.submissions.length, 0);
+    assert.equal(hTypeAbort.lexical.getText(), 'User kept typing here', 'Must NOT wipe user typing after Strategy A abort');
+    assert.equal(hTypeAbort.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1);
+  });
+
+  it('Test X (Round-4 P1-A Exact-Draft Submit Guard, P1-B Safe Restore, P1-C Hot-Upgrade Resend Guard & P2-2 execCommand Self-Edit Guard)', async (t) => {
+    // 1) P1-A: Exact-draft manual submit guard across rejected submit, non-matching submit, slash command, TTL window, and confirm Promise rejection
+    let p1aOffset = 0;
+    const hP1A = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, persistDraftBackup: true, sendReceiptTimeoutMs: 350 },
+      initialCascadeId: 'conv-a',
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 },
+      initialText: 'Exact original draft',
+      nowFn: () => Date.now() + p1aOffset,
+      onMessageSubmit() {
+        // Ignore resend -> receipt-unconfirmed -> autoBackfilled: true + backup stored
+      },
+    });
+    t.after(() => hP1A.destroy());
+
+    hP1A.pressEnter();
+    await waitFor(() => hP1A.submissions.length >= 2 && !hP1A.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 4000,
+      label: 'P1-A receipt-unconfirmed baseline',
+    });
+    assert.equal(hP1A.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1);
+    assert.ok(hP1A.storage.getItem('ptmod:auto-compact:draft:conv-a'));
+
+    // 1a) Rejected exact-draft submit (stamps manualSubmitSeenAt), then replacing with unrelated message + clear + busy MUST NOT delete backup
+    hP1A.pressEnter(); // exact draft rejected (stays in composer, stays idle)
+    hP1A.lexical.setText('Different message after rejected submit');
+    hP1A.pressEnter();
+    hP1A.lexical.clear();
+    hP1A.runningConversations.add('conv-a');
+    hP1A.sandbox.__ptModAutoCompact.setConfig(hP1A.sandbox.__ptModAutoCompact.config);
+    assert.equal(hP1A.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1, 'Different submit after rejected matching submit must NOT delete recovery');
+    assert.ok(hP1A.storage.getItem('ptmod:auto-compact:draft:conv-a'));
+
+    // 1b) Rejected exact-draft submit followed by capture-phase input edit (no handleSubmitEvent) invalidates manualSubmitSeenAt
+    hP1A.runningConversations.delete('conv-a');
+    hP1A.lexical.setText('Exact original draft');
+    hP1A.pressEnter(); // stamps manualSubmitSeenAt
+    hP1A.lexical.setText('Edited after rejected exact submit');
+    hP1A.editorEl.dispatchEvent(new FakeEvent('input', { bubbles: true }));
+    hP1A.lexical.clear();
+    hP1A.runningConversations.add('conv-a');
+    hP1A.sandbox.__ptModAutoCompact.setConfig(hP1A.sandbox.__ptModAutoCompact.config);
+    assert.equal(hP1A.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1, 'input edit must invalidate manualSubmitSeenAt');
+    assert.ok(hP1A.storage.getItem('ptmod:auto-compact:draft:conv-a'));
+
+    // 1c) Rejected exact-draft submit followed by slash command ('/help') -> empty + busy MUST NOT delete backup
+    hP1A.runningConversations.delete('conv-a');
+    hP1A.lexical.setText('Exact original draft');
+    hP1A.pressEnter(); // stamps manualSubmitSeenAt
+    hP1A.lexical.setText('/help');
+    hP1A.pressEnter(); // slash early return resets manualSubmitSeenAt = 0
+    hP1A.lexical.clear();
+    hP1A.runningConversations.add('conv-a');
+    hP1A.sandbox.__ptModAutoCompact.setConfig(hP1A.sandbox.__ptModAutoCompact.config);
+    assert.equal(hP1A.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1, 'Slash command after rejected exact submit must NOT delete recovery');
+    assert.ok(hP1A.storage.getItem('ptmod:auto-compact:draft:conv-a'));
+
+    // 1d) Advancing clock past clearWindowMs (+4000ms) invalidates manualSubmitSeenAt even if empty + busy occurs afterward
+    hP1A.runningConversations.delete('conv-a');
+    hP1A.lexical.setText('Exact original draft');
+    hP1A.pressEnter(); // stamps manualSubmitSeenAt
+    p1aOffset += 4_000;
+    hP1A.lexical.clear();
+    hP1A.runningConversations.add('conv-a');
+    hP1A.sandbox.__ptModAutoCompact.setConfig(hP1A.sandbox.__ptModAutoCompact.config);
+    assert.equal(hP1A.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1, 'Stale manualSubmitSeenAt past clearWindowMs must invalidate');
+    assert.ok(hP1A.storage.getItem('ptmod:auto-compact:draft:conv-a'));
+
+    // 1f) Restore and submit exact original draft when accepted (empty + busy within clearWindowMs) -> clears both
+    hP1A.runningConversations.delete('conv-a');
+    hP1A.lexical.setText('Exact original draft');
+    hP1A.pressEnter();
+    hP1A.lexical.clear();
+    hP1A.runningConversations.add('conv-a');
+    hP1A.sandbox.__ptModAutoCompact.setConfig(hP1A.sandbox.__ptModAutoCompact.config);
+    assert.equal(hP1A.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 0);
+    assert.equal(hP1A.storage.getItem('ptmod:auto-compact:draft:conv-a'), null);
+
+    // 1e) Confirm-banner "本次直接发送" unsettled deferred Promise ordering guard (reject + resolve)
+    let clockOffset = 0;
+    let directSubmitMode = 'ignore'; // 'ignore' | 'defer-reject' | 'defer-resolve'
+    let rejectDeferredDirect = null;
+    let resolveDeferredDirect = null;
+    const hConfirmP1A = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, persistDraftBackup: true, sendReceiptTimeoutMs: 350 },
+      initialCascadeId: 'conv-a',
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 },
+      initialText: 'Confirm direct send exact draft',
+      nowFn: () => Date.now() + clockOffset,
+      onMessageSubmit(_rec, api) {
+        if (directSubmitMode === 'defer-reject') {
+          api.lexical.clear();
+          api.runningConversations.add(api.cascadeId);
+          return new Promise((_resolve, reject) => { rejectDeferredDirect = reject; });
+        }
+        if (directSubmitMode === 'defer-resolve') {
+          api.lexical.clear();
+          api.runningConversations.add(api.cascadeId);
+          return new Promise(resolve => { resolveDeferredDirect = resolve; });
+        }
+      },
+    });
+    t.after(() => hConfirmP1A.destroy());
+    hConfirmP1A.pressEnter();
+    await waitFor(() => hConfirmP1A.submissions.length >= 2 && !hConfirmP1A.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 4000,
+      label: 'P1-A confirm direct-send baseline',
+    });
+    clockOffset += 10_000; // Advance past 5s cooldownMs so confirm banner mounts
+    hConfirmP1A.sandbox.__ptModAutoCompact.setConfig({ ...hConfirmP1A.sandbox.__ptModAutoCompact.config, mode: 'confirm' });
+    hConfirmP1A.setUsage('conv-a', { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 });
+    hConfirmP1A.pressEnter();
+    const directSendBtn1 = hConfirmP1A.doc.querySelector('[data-testid="ptmod-auto-compact-confirm-send-now"]');
+    assert.ok(directSendBtn1);
+    directSubmitMode = 'defer-reject';
+    directSendBtn1.click();
+    assert.equal(typeof rejectDeferredDirect, 'function');
+
+    // BEFORE rejecting the deferred Promise, empty + busy poll MUST NOT delete recovery or localStorage backup!
+    hConfirmP1A.sandbox.__ptModAutoCompact.setConfig(hConfirmP1A.sandbox.__ptModAutoCompact.config);
+    assert.equal(hConfirmP1A.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1, 'Unsettled direct-send Promise must NOT allow premature deletion');
+    assert.ok(hConfirmP1A.storage.getItem('ptmod:auto-compact:draft:conv-a'));
+
+    // Reject deferred Promise, flush microtasks, poll again, and submit unrelated message -> recovery & backup STILL exist
+    rejectDeferredDirect(new Error('deferred direct send rejected'));
+    await waitMs(0);
+    hConfirmP1A.sandbox.__ptModAutoCompact.setConfig(hConfirmP1A.sandbox.__ptModAutoCompact.config);
+    assert.equal(hConfirmP1A.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1);
+    assert.ok(hConfirmP1A.storage.getItem('ptmod:auto-compact:draft:conv-a'));
+    hConfirmP1A.runningConversations.delete('conv-a');
+    hConfirmP1A.lexical.setText('Unrelated after rejected direct send');
+    clockOffset += 10_000;
+    hConfirmP1A.sandbox.__ptModAutoCompact.setConfig({ ...hConfirmP1A.sandbox.__ptModAutoCompact.config, mode: 'off' });
+    hConfirmP1A.pressEnter();
+    hConfirmP1A.lexical.clear();
+    hConfirmP1A.runningConversations.add('conv-a');
+    hConfirmP1A.sandbox.__ptModAutoCompact.setConfig(hConfirmP1A.sandbox.__ptModAutoCompact.config);
+    assert.equal(hConfirmP1A.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1);
+    assert.ok(hConfirmP1A.storage.getItem('ptmod:auto-compact:draft:conv-a'));
+
+    // Now restore exact draft and test positive async path: deferred Promise keeps pending until resolved, then clears!
+    hConfirmP1A.runningConversations.delete('conv-a');
+    hConfirmP1A.sandbox.__ptModAutoCompact.setConfig({ ...hConfirmP1A.sandbox.__ptModAutoCompact.config, mode: 'confirm' });
+    hConfirmP1A.lexical.setText('Confirm direct send exact draft');
+    clockOffset += 10_000;
+    hConfirmP1A.pressEnter();
+    const directSendBtn2 = hConfirmP1A.doc.querySelector('[data-testid="ptmod-auto-compact-confirm-send-now"]');
+    assert.ok(directSendBtn2);
+    directSubmitMode = 'defer-resolve';
+    directSendBtn2.click();
+    assert.equal(typeof resolveDeferredDirect, 'function');
+    hConfirmP1A.sandbox.__ptModAutoCompact.setConfig(hConfirmP1A.sandbox.__ptModAutoCompact.config);
+    assert.equal(hConfirmP1A.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1, 'Must remain queued before deferred Promise resolves');
+    assert.ok(hConfirmP1A.storage.getItem('ptmod:auto-compact:draft:conv-a'));
+    resolveDeferredDirect();
+    await waitMs(0); // Flush Promise.then -> stamps manualSubmitSeenAt & triggers syncBadgeAndBackup()
+    assert.equal(hConfirmP1A.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 0);
+    assert.equal(hConfirmP1A.storage.getItem('ptmod:auto-compact:draft:conv-a'), null);
+
+    // 2) P1-B: insert-user-edited with [/compact](slashCommand;compact) + new text is never auto-backfilled or overwritten by restore
+    let typedAfterPill = false;
+    const hP1B = createRendererHarness({
+      config: { mode: 'auto', autoResend: true },
+      enableContextScopeMention: true,
+      contextScopeText: '[/compact](slashCommand;compact)',
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 },
+      initialText: 'Old snapshot draft',
+      onLexicalUpdate(lex) {
+        if (!typedAfterPill && lex.getText() === '[/compact](slashCommand;compact)') {
+          typedAfterPill = true;
+          setTimeout(() => {
+            hP1B.pressEnter({ key: 'n', code: 'KeyN', keyCode: 78 });
+            lex.setText('[/compact](slashCommand;compact) new user text');
+          }, 15);
+        }
+      },
+    });
+    t.after(() => hP1B.destroy());
+    hP1B.pressEnter();
+    await waitFor(() => typedAfterPill && !hP1B.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 3000,
+      label: 'P1-B insert-user-edited abort',
+    });
+    assert.equal(hP1B.submissions.length, 0);
+    assert.equal(hP1B.lexical.getText(), '[/compact](slashCommand;compact) new user text');
+    assert.equal(hP1B.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1);
+
+    // Neither syncBadgeAndBackup() nor manual backup restore button may overwrite '[/compact](slashCommand;compact) new user text'
+    hP1B.sandbox.__ptModAutoCompact.setConfig(hP1B.sandbox.__ptModAutoCompact.config);
+    assert.equal(hP1B.lexical.getText(), '[/compact](slashCommand;compact) new user text');
+    const p1bRestoreBtn = hP1B.doc.querySelector('[data-testid="ptmod-auto-compact-backup-restore"]');
+    assert.ok(p1bRestoreBtn);
+    p1bRestoreBtn.click();
+    assert.equal(hP1B.lexical.getText(), '[/compact](slashCommand;compact) new user text');
+
+    // 3) P1-C: Hot buildHash upgrade while Phase 4 waitForSendReceipt is pending (resendDispatched === true)
+    const hP1C = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, persistDraftBackup: true, sendReceiptTimeoutMs: 1200 },
+      initialCascadeId: 'conv-a',
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 },
+      initialText: 'Dispatched once only',
+      onMessageSubmit(_rec, api) {
+        api.lexical.clear(); // Dispatched and cleared, while async submit promise is still pending receipt
+        return new Promise(() => {});
+      },
+    });
+    t.after(() => hP1C.destroy());
+    hP1C.pressEnter();
+    await waitFor(() => hP1C.submissions.length === 2 && hP1C.sandbox.__ptModAutoCompact.getState().activeJob?.phase === 'waiting-receipt', {
+      timeoutMs: 4000,
+      label: 'P1-C Phase 4 waiting-receipt',
+    });
+    assert.equal(hP1C.lexical.getText(), '');
+
+    // Trigger hot buildHash upgrade during waitForSendReceipt (persistDraftBackup=true)
+    hP1C.reInject({ mode: 'auto', autoResend: true, persistDraftBackup: true }, 'hot-upgrade-p1c');
+    assert.equal(hP1C.sandbox.__ptModAutoCompact.buildHash, 'hot-upgrade-p1c');
+    assert.equal(hP1C.lexical.getText(), '', 'Hot upgrade after resendDispatched must NOT re-insert draft into empty composer');
+    assert.equal(hP1C.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1);
+    assert.ok(hP1C.storage.getItem('ptmod:auto-compact:draft:conv-a'));
+    const p1cBanner = hP1C.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]');
+    assert.ok(p1cBanner);
+    assert.equal(p1cBanner.getAttribute('data-reason'), 'upgrade-handoff-unconfirmed');
+    assert.equal(p1cBanner.getAttribute('data-backfilled'), '1');
+    assert.ok(p1cBanner.textContent.includes('升级前已尝试自动续发（未确认回执）'));
+
+    // Switching away and back leaves composer empty, and an unrelated submit + busy MUST NOT auto-delete upgrade-handoff-unconfirmed
+    hP1C.switchConversation('conv-b', { text: 'In B' });
+    hP1C.switchConversation('conv-a', { text: '' });
+    assert.equal(hP1C.lexical.getText(), '');
+    hP1C.lexical.setText('Other message after rejected upgrade resend');
+    hP1C.pressEnter();
+    hP1C.lexical.clear();
+    hP1C.runningConversations.add('conv-a');
+    hP1C.sandbox.__ptModAutoCompact.setConfig(hP1C.sandbox.__ptModAutoCompact.config);
+    assert.equal(hP1C.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 1, 'Unrelated submit after unconfirmed upgrade handoff must NOT delete recovery');
+    assert.ok(hP1C.storage.getItem('ptmod:auto-compact:draft:conv-a'));
+
+    // Clicking Discard cleanly clears both pendingRestoresByCascade and localStorage backup and removes the banner
+    const p1cDiscardBtn = hP1C.doc.querySelector('[data-testid="ptmod-auto-compact-backup-discard"]');
+    assert.ok(p1cDiscardBtn);
+    p1cDiscardBtn.click();
+    assert.equal(hP1C.sandbox.__ptModAutoCompact.getState().pendingRestoreCount, 0);
+    assert.equal(hP1C.storage.getItem('ptmod:auto-compact:draft:conv-a'), null);
+    assert.equal(hP1C.doc.querySelector('[data-testid="ptmod-auto-compact-backup"]'), null);
+
+    // 4) P2-2: Strategy B document.execCommand('insertText', ...) firing synchronous input does NOT trip userEditedDuringInsert
+    let execCommandCalls = 0;
+    let savedTextNodeEntry = null;
+    const hExecCmd = createRendererHarness({
+      config: { mode: 'auto', autoResend: true, focusPreset: 'coding' },
+      disableBmImportJson: true,
+      enableSlashMenuFallback: true,
+      initialUsage: { usedPercent: 78, usedTokens: 390_000, maxTokens: 1_000_000 },
+      initialText: 'Strategy B execCommand draft',
+      onLexicalUpdate(lex) {
+        // Once Strategy B menu click sets beautifulMention, remove 'text' node klass so appendFocusPromptToMention falls back to execCommand
+        if (!savedTextNodeEntry && lex.getText().trim() === '/compact') {
+          Promise.resolve().then(() => {
+            const origOpt = hExecCmd.doc.querySelector('[data-testid="fake-slash-menu"] [role="option"]');
+            if (origOpt && !savedTextNodeEntry) {
+              const origClick = origOpt.click.bind(origOpt);
+              origOpt.click = () => {
+                origClick();
+                savedTextNodeEntry = lex._nodes.get('text');
+                lex._nodes.delete('text');
+              };
+            }
+          });
+        }
+      },
+    });
+    t.after(() => hExecCmd.destroy());
+    hExecCmd.doc.createRange = () => ({ selectNodeContents() {}, collapse() {} });
+    hExecCmd.sandbox.getSelection = () => ({ removeAllRanges() {}, addRange() {} });
+    hExecCmd.doc.execCommand = (cmd, _ui, val) => {
+      if (cmd !== 'insertText') return false;
+      execCommandCalls += 1;
+      hExecCmd.editorEl.dispatchEvent(new FakeEvent('beforeinput', { bubbles: true }));
+      hExecCmd.editorEl.dispatchEvent(new FakeEvent('input', { bubbles: true }));
+      if (savedTextNodeEntry) {
+        hExecCmd.lexical._nodes.set('text', savedTextNodeEntry);
+      }
+      const TextKlass = hExecCmd.lexical._nodes.get('text')?.klass;
+      if (TextKlass) {
+        const st = hExecCmd.lexical.getEditorState();
+        const root = st._nodeMap.get('root');
+        const p = root._children[root._children.length - 1];
+        p.append(new TextKlass(val));
+        st.rebuild();
+      }
+      return true;
+    };
+
+    hExecCmd.pressEnter();
+    await waitFor(() => hExecCmd.submissions.length >= 2 && !hExecCmd.sandbox.__ptModAutoCompact.getState().activeJob, {
+      timeoutMs: 5000,
+      label: 'P2-2 Strategy B execCommand completion',
+    });
+    assert.ok(execCommandCalls >= 1, 'Expected appendFocusPromptToMention to exercise execCommand fallback');
+    assert.equal(hExecCmd.submissions[0].isCompactPill, true);
+    assert.equal(hExecCmd.submissions[0].text.includes(FOCUS_PRESET_PROMPTS.coding), true);
+    assert.equal(hExecCmd.submissions[1].text, 'Strategy B execCommand draft');
+  });
 });
+
+function mkdirSafe(dirPath) {
+  mkdirSync(dirPath, { recursive: true });
+}

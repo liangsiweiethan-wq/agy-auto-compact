@@ -32,7 +32,12 @@ export const RUNTIME_ENTRIES = Object.freeze([
 ]);
 
 const SKIPPED_NESTED_FILES = new Set(['.DS_Store']);
-const FORBIDDEN_NESTED_DIRS = new Set(['.git', '.github', 'node_modules', 'test', 'scripts']);
+const FORBIDDEN_NESTED_DIRS = new Set(['.git', '.github', 'node_modules', 'test', 'scripts', 'tmp', 'dist-bundle']);
+const FORBIDDEN_FILE_SUFFIXES = ['.log'];
+
+function isSkippedOrExcludedFile(name) {
+  return SKIPPED_NESTED_FILES.has(name) || FORBIDDEN_FILE_SUFFIXES.some(ext => name.endsWith(ext));
+}
 
 export function getDefaultTargetDir(home = homedir()) {
   return join(home, '.gemini', 'config', 'plugins', PLUGIN_ID);
@@ -44,9 +49,11 @@ export function checkNodeEnvironment(opts = {}) {
   const WebSocketImpl = Object.hasOwn(opts, 'WebSocketImpl') ? opts.WebSocketImpl : globalThis.WebSocket;
   const errors = [];
   const rawVersion = String(versions?.node || '');
-  const major = Number(rawVersion.split('.')[0]);
-  if (!Number.isInteger(major) || major < 22) {
-    errors.push(`Node.js >= 22 is required (detected: ${rawVersion || 'unknown'}).`);
+  const parts = rawVersion.split('.').map(Number);
+  const major = parts[0] || 0;
+  const minor = parts[1] || 0;
+  if (!Number.isInteger(major) || major < 22 || (major === 22 && minor < 4)) {
+    errors.push(`Node.js >= 22.4.0 is required (detected: ${rawVersion || 'unknown'}).`);
   }
   if (typeof fetchImpl !== 'function') {
     errors.push('Global fetch() is required (available by default in Node.js >= 22).');
@@ -111,13 +118,28 @@ function assertSafeTargetDir(targetDir, repoRoot) {
   }
   const resolvedTarget = resolve(targetDir);
   const resolvedRepo = resolve(repoRoot);
+  const resolvedHome = resolve(homedir());
   const root = parse(resolvedTarget).root;
 
   if (resolvedTarget === root) {
     throw new Error(`Refusing to install into filesystem root: "${resolvedTarget}"`);
   }
-  if (resolvedTarget === resolve(homedir())) {
+  if (resolvedTarget === resolvedHome) {
     throw new Error(`Refusing to install directly into home directory: "${resolvedTarget}"`);
+  }
+  const protectedDirs = [
+    join(resolvedHome, '.gemini'),
+    join(resolvedHome, '.gemini', 'config'),
+    join(resolvedHome, '.gemini', 'config', 'plugins'),
+    join(resolvedHome, '.gemini', 'antigravity'),
+    join(resolvedHome, '.gemini', 'antigravity', 'plugin_data'),
+  ];
+  if (protectedDirs.includes(resolvedTarget)) {
+    throw new Error(`Refusing to install directly into shared Antigravity directory: "${resolvedTarget}"`);
+  }
+  const powertoolsDir = join(resolvedHome, '.gemini', 'config', 'plugins', 'agy-powertools');
+  if (isSameOrAncestor(powertoolsDir, resolvedTarget) || resolvedTarget.split(sep).includes('agy-powertools')) {
+    throw new Error(`Refusing to install into agy-powertools directory: "${resolvedTarget}"`);
   }
   if (isSameOrAncestor(resolvedTarget, resolvedRepo)) {
     throw new Error(`Refusing to install into repository or its ancestor: "${resolvedTarget}"`);
@@ -130,6 +152,20 @@ function assertSafeTargetDir(targetDir, repoRoot) {
     }
     if (!existing.isDirectory()) {
       throw new Error(`Target path exists and is not a directory: "${resolvedTarget}"`);
+    }
+    const existingEntries = readdirSync(resolvedTarget);
+    if (existingEntries.length > 0) {
+      const destManifest = join(resolvedTarget, 'plugin.json');
+      try {
+        const verified = validatePluginManifest(destManifest);
+        if (verified.manifest.name !== PLUGIN_ID) {
+          throw new Error(`unexpected plugin name ${verified.manifest.name}`);
+        }
+      } catch (err) {
+        throw new Error(
+          `Refusing to overwrite existing non-empty directory without matching ${PLUGIN_ID} plugin.json ("${resolvedTarget}"): ${err?.message || err}`,
+        );
+      }
     }
   }
   return resolvedTarget;
@@ -148,7 +184,12 @@ function validateSourceTree(srcPath, relLabel) {
       if (childStat.isSymbolicLink()) {
         throw new Error(`Refusing symlink in source payload: "${childLabel}"`);
       }
-      if (SKIPPED_NESTED_FILES.has(name)) continue;
+      if (isSkippedOrExcludedFile(name)) {
+        if (FORBIDDEN_FILE_SUFFIXES.some(ext => name.endsWith(ext))) {
+          throw new Error(`Refusing non-runtime log file inside source payload: "${childLabel}"`);
+        }
+        continue;
+      }
       if (FORBIDDEN_NESTED_DIRS.has(name)) {
         throw new Error(`Refusing non-runtime entry inside source payload: "${childLabel}"`);
       }
@@ -179,7 +220,7 @@ function copyEntryStrict(srcPath, destPath, relLabel) {
       if (childStat.isSymbolicLink()) {
         throw new Error(`Refusing symlink during copy: "${relLabel}/${name}"`);
       }
-      if (SKIPPED_NESTED_FILES.has(name)) continue;
+      if (isSkippedOrExcludedFile(name)) continue;
       copyEntryStrict(childSrc, join(destPath, name), `${relLabel}/${name}`);
     }
     return;
