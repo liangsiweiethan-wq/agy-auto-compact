@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node-version: [22, 24]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Syntax check
+        run: npm run check
+
+      - name: Run unit and renderer harness tests
+        run: npm test
+
+      - name: Privacy and manifest scan
+        run: npm run privacy-check
+
+      - name: Clean install and uninstall smoke test
+        shell: bash
+        run: |
+          node --input-type=module <<'EOF'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+
+          const sandbox = mkdtempSync(join(tmpdir(), 'agy-auto-compact-smoke-'));
+          const targetDir = join(sandbox, 'plugins', 'agy-powertools-mods-auto-compact');
+          const dataDir = join(sandbox, 'plugin_data', 'agy-powertools-mods-auto-compact');
+          const env = {
+            ...process.env,
+            ANTIGRAVITY_CDP_PORT_FILE: join(sandbox, 'nonexistent-DevToolsActivePort'),
+          };
+
+          try {
+            execFileSync(process.execPath, ['scripts/install.mjs', '--target-dir', targetDir], {
+              stdio: 'inherit',
+              env,
+            });
+
+            for (const rel of [
+              'plugin.json',
+              'package.json',
+              'LICENSE',
+              'lib/config.mjs',
+              'sidecars/auto-compact/main.mjs',
+              'sidecars/auto-compact/sidecar.json',
+            ]) {
+              assert.equal(existsSync(join(targetDir, rel)), true, `Expected installed file: ${rel}`);
+            }
+
+            for (const excluded of ['.git', '.github', 'scripts', 'test', 'node_modules']) {
+              assert.equal(existsSync(join(targetDir, excluded)), false, `Unexpected non-runtime entry: ${excluded}`);
+            }
+
+            mkdirSync(dataDir, { recursive: true });
+            writeFileSync(join(dataDir, 'config.json'), '{}\n', 'utf8');
+
+            execFileSync(
+              process.execPath,
+              ['scripts/uninstall.mjs', '--target-dir', targetDir, '--data-dir', dataDir, '--purge-data'],
+              { stdio: 'inherit', env },
+            );
+
+            assert.equal(existsSync(targetDir), false, 'Target directory should be removed after uninstall');
+            assert.equal(existsSync(dataDir), false, 'Data directory should be removed with --purge-data');
+          } finally {
+            rmSync(sandbox, { recursive: true, force: true });
+          }
+          EOF

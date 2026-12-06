@@ -1,0 +1,9 @@
+{
+  "name": "agy-powertools-mods-auto-compact",
+  "displayName": "Auto Compact",
+  "version": "1.0.0",
+  "author": "liangsiweiethan-wq",
+  "repository": "https://github.com/liangsiweiethan-wq/agy-powertools-mods-auto-compact",
+  "homepage": "https://github.com/liangsiweiethan-wq/agy-powertools-mods-auto-compact",
+  "description": "Companion mod for Antigravity: Mode A (auto two-phase /compact + resend) & Mode B (confirm before send) on configurable %/token thresholds."
+}

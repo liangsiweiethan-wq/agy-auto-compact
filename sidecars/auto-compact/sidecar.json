@@ -1,0 +1,16 @@
+{
+  "command": "node",
+  "args": [
+    "main.mjs"
+  ],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "Auto Compact",
+  "description": "Monitors Antigravity Hub context usage via local CDP and triggers native /compact (Mode A auto or Mode B confirm) at configurable thresholds.",
+  "has_web_ui": false,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  }
+}

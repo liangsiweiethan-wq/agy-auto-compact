@@ -1,0 +1,19 @@
+{
+  "name": "agy-powertools-mods-auto-compact",
+  "version": "1.0.0",
+  "description": "Companion plugin for Antigravity providing Mode A (auto two-phase /compact + resend) and Mode B (confirm-before-send) with in-UI settings.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "check": "node -e \"import('node:fs').then(async fs=>{for(const f of ['lib/config.mjs','lib/lock.mjs','lib/cdp-client.mjs','lib/renderer-script.mjs','sidecars/auto-compact/main.mjs','scripts/install.mjs','scripts/uninstall.mjs','scripts/privacy-scan.mjs','test/auto-compact.test.mjs']){const {execFileSync}=await import('node:child_process');execFileSync(process.execPath,['--check',f],{stdio:'inherit'})}})\"",
+    "test": "node --test test/auto-compact.test.mjs",
+    "probe": "node sidecars/auto-compact/main.mjs --probe",
+    "privacy-check": "node scripts/privacy-scan.mjs",
+    "install-plugin": "node scripts/install.mjs",
+    "uninstall-plugin": "node scripts/uninstall.mjs"
+  },
+  "author": "liangsiweiethan-wq",
+  "license": "MIT"
+}
