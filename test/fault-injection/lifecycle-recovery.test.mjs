@@ -161,10 +161,14 @@ describe('fault-injection: lifecycle signals, WAL crash recovery, and install/un
       },
     });
     try {
-      const mod = await import(`../../scripts/install.mjs?rollbackCase=${Date.now()}`);
+      let mod;
+      try {
+        mod = await import(`../../scripts/install.mjs?rollbackCase=${Date.now()}`);
+      } finally {
+        hooksHandle.deregister();
+      }
       assert.throws(() => mod.installPlugin({ repoRoot: REPO_ROOT, targetDir, retryDelaysMs: [1, 1] }), /injected swap failure/);
     } finally {
-      hooksHandle.deregister();
       delete globalThis.__acMockFs;
     }
     assert.equal(readFileSync(join(targetDir, 'existing-sentinel.txt'), 'utf8'), 'keep-on-failed-upgrade');
