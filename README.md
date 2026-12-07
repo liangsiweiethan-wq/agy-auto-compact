@@ -42,13 +42,11 @@
   - 崩溃重启时未决 `sending` 条目降级为 `unknown`，损坏的 WAL 保留为 `.corrupt.<ts>`；超过 `outboxTtlMs`（`600000` ms，10 分钟）仍未发出的条目仅标记 `status: "expired"` 并**继续保留在磁盘与 Aux Pane 队列中**，绝不静默覆写销毁——仅在确认 `clientMessageId` 已落盘（`sent`）或用户显式 `discard` 后才调用 `shredAndUnlink()` 零字节覆写清理。
   - 绝不在 RPC 网络超时或连接断开等模糊错误后重试 CDP（防止双发压缩）：仅在确定未执行前失败才回退，并通过 `tick()` 周期性核对轨迹状态完成兜底核销。
 
-### 4. `PreInvocation` 压缩后回水与重锚（内置 `agy-context-guard` 能力）
+### 4. `PreInvocation` 轻量化委托入口（默认禁用，由 `agy-context` 统一接管）
 
-- 通过根目录 `hooks.json` 注册 `node ./src/hook/pre-invocation.mjs`（5 秒超时，任何异常均 fail-open 返回 `{}` 且退出码 `0`）。
-- 仅写 `PLUGIN_DATA/rehydrate-state/<cid>.json`，严格只读读取 `PLUGIN_DATA/config.json` 与历史 `../agy-context-guard/state/<cid>.json`（实现从旧版 `agy-context-guard` 零重复迁移）。
-- 在转录日志 `SYSTEM_MESSAGE` 中同时识别 `[AGY-CONTEXT-GUARD REHYDRATE` 与 `[AGY-AUTO-COMPACT REHYDRATE` 双标记去重，杜绝重复注入。
-- 严格遵循 `<= 12,000` UTF-8 字节上限，保留跨 Fork 祖先链（最多 4 跳）、最近修改的工作区文件路径、命中仓库的 `AGENTS.md`/`GEMINI.md` 路径与 `agy-transcript-search_fts` 检索建议。
-- 仓库内提供简洁中性的开源默认状态锚点；个人定制提示可通过本地 `~/.gemini/antigravity/plugin_data/agy-auto-compact/config.json` 中的 `reanchorNote` 或 `reanchorFile` 覆盖（绝不进入 Git 仓库）。
+- 根目录 `hooks.json` 保留 `node ./src/hook/pre-invocation.mjs` 入口并默认声明 `"enabled": false`，在由 `agy-context` 承担压缩后回水时彻底消除空跑子进程开销。
+- 当配置开启 `rehydrateEnabled !== false` 时，该入口仅做 fail-open 校验与安全委托，直接调用同级 `agy-context/src/guard/cli.mjs`（不再在仓内维护重复的 `rehydrate.mjs` 实现，所有异常均返回 `{}` 且退出码 `0`）。
+- 严格遵循无 `metadata` 约束，保留兼容 `rehydrateEnabled: false` 与 `AGY_AUTO_COMPACT_NO_NOTIFY=1` 转发。
 
 ---
 
@@ -129,7 +127,7 @@ node scripts/uninstall.mjs --purge-data
 | `minGainTokens` | `number` | `20000` | `1000` – `200000` | 判定有效压缩的最小 Token 降幅 |
 | `idleGraceMs` | `number` | `15000` | `1000` – `120000` | `idle-auto` 触发前的可见宽限倒计时（毫秒） |
 | `idleRecentWindowMs` | `number` | `1800000` | `60000` – `86400000` | 仅对最近 30 分钟内活跃过的会话启用空闲自动压缩（毫秒） |
-| `maxAutoCompactions` | `number` | `2` | `1` – `10` | 同一会话达到该连续压缩次数后自动降级为 Handoff 建议 |
+| `maxAutoCompactions` | `number` | `2` | `0` – `10` | 同一会话达到该连续压缩次数后自动降级为 Handoff 建议（`0` = 不限次数） |
 | `autoResend` | `boolean` | `true` | `true` \| `false` | `pre-send-auto` 校验降幅后是否自动续发 |
 | `cooldownMs` | `number` | `120000` | `5000` – `3600000` | 同会话两次自动压缩之间的最小冷却时间（毫秒） |
 | `submitStartTimeoutMs` | `number` | `8000` | `1500` – `30000` | 等待 `/compact` 启动确认的超时时间（毫秒） |

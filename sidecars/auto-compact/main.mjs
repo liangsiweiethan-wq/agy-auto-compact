@@ -21,6 +21,7 @@ import {
   buildSessionViews,
   createActionHandler,
   createSidecarLogger,
+  notifyCapReached,
 } from '../../src/sidecar/controller-helpers.mjs';
 import {
   buildDoctorReport,
@@ -169,6 +170,7 @@ export function createSidecarController({
       }
       pushRendererUpdate();
     },
+    onHandoffRecommended: (s) => notifyCapReached(lastGoodConfig, s, env),
     onStateChange: pushRendererUpdate,
   });
 

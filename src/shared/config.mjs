@@ -86,7 +86,9 @@ export function normalizeConfig(raw = {}) {
     minGainTokens: clampInt(src.minGainTokens, DEFAULT_CONFIG.minGainTokens, 1_000, 200_000),
     idleGraceMs: clampInt(src.idleGraceMs, DEFAULT_CONFIG.idleGraceMs, 1_000, 120_000),
     idleRecentWindowMs: clampInt(src.idleRecentWindowMs, DEFAULT_CONFIG.idleRecentWindowMs, 60_000, 86_400_000),
-    maxAutoCompactions: clampInt(src.maxAutoCompactions, DEFAULT_CONFIG.maxAutoCompactions, 1, 10),
+    maxAutoCompactions: (src.maxAutoCompactions === null || typeof src.maxAutoCompactions === 'boolean' || (typeof src.maxAutoCompactions === 'string' && !src.maxAutoCompactions.trim()))
+      ? DEFAULT_CONFIG.maxAutoCompactions
+      : clampInt(src.maxAutoCompactions, DEFAULT_CONFIG.maxAutoCompactions, 0, 10),
     autoResend: pickBool(src.autoResend, DEFAULT_CONFIG.autoResend),
     cooldownMs: clampInt(src.cooldownMs, DEFAULT_CONFIG.cooldownMs, 5_000, 3_600_000),
     submitStartTimeoutMs: clampInt(src.submitStartTimeoutMs, DEFAULT_CONFIG.submitStartTimeoutMs, 1_500, 30_000),

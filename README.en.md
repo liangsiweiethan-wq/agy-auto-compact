@@ -44,12 +44,11 @@ A zero-dependency, full-stack Antigravity v2 (`>= 2.38.0`) companion plugin that
 - Displays live sessions (`24.3% · 124k/512k`), countdowns, Outbox queue controls (`Retry` / `Copy` / `Discard`), unified auto-save settings with collapsible **Advanced** options, 1-click Handoff Brief generator, recent outcomes log, and live `doctor` telemetry.
 - In-composer UI mounts via `MutationObserver` (zero 500ms idle polling) and pushes lightweight `applyState` JSON diffs instead of re-injecting bundles.
 
-### 5. Integrated `PreInvocation` Rehydration Hook
+### 5. Lightweight `PreInvocation` Delegate (Disabled by Default)
 
-- Registered at root `hooks.json` (`node ./src/hook/pre-invocation.mjs`, 5s timeout, fail-open `{}` exit `0`).
-- Emits strictly plain `{ injectSteps: [{ systemMessage: { systemMessage } }] }` with **no `metadata` field** (immune to Antigravity `2.38.0` `proto_utils.go:34` map-scrub panics).
-- Owns `PLUGIN_DATA/rehydrate-state/<cid>.json` exclusively, reads `config.json` strictly read-only, falls back once read-only to `../agy-context-guard/state/<cid>.json`, and deduplicates both `[AGY-CONTEXT-GUARD REHYDRATE` and `[AGY-AUTO-COMPACT REHYDRATE` markers.
-- Respects `<= 12,000` UTF-8 bytes, fork lineage (up to 4 hops), recently modified paths, touched `AGENTS.md`/`GEMINI.md` paths, `agy-transcript-search_fts` lookup hints, and optional local `reanchorNote` / `reanchorFile` overrides.
+- Root `hooks.json` registers `node ./src/hook/pre-invocation.mjs` with `"enabled": false` by default, eliminating redundant no-op hook process spawns when `agy-context` manages post-compaction rehydration.
+- When enabled (`rehydrateEnabled !== false`), `pre-invocation.mjs` acts strictly as a fail-open delegate to sibling `agy-context/src/guard/cli.mjs` (eliminating duplicate `rehydrate.mjs` logic while returning `{}` exit `0` on any error).
+- Preserves the zero-`metadata` `systemMessage` contract, `rehydrateEnabled: false` short-circuiting, and `AGY_AUTO_COMPACT_NO_NOTIFY=1` forwarding.
 
 ---
 
@@ -130,7 +129,7 @@ Stored at `~/.gemini/antigravity/plugin_data/agy-auto-compact/config.json` (edit
 | `minGainTokens` | `number` | `20000` | `1000` – `200000` | Minimum token drop for meaningful compaction gain |
 | `idleGraceMs` | `number` | `15000` | `1000` – `120000` | Visible grace countdown before `idle-auto` dispatches `/compact` (ms) |
 | `idleRecentWindowMs` | `number` | `1800000` | `60000` – `86400000` | Activity window limiting `idle-auto` to recently active conversations (ms) |
-| `maxAutoCompactions` | `number` | `2` | `1` – `10` | Compaction count after which `idle-auto` auto-demotes to Handoff guidance |
+| `maxAutoCompactions` | `number` | `2` | `0` – `10` | Compaction count after which `idle-auto` auto-demotes to Handoff guidance (`0` = unlimited) |
 | `autoResend` | `boolean` | `true` | `true` \| `false` | Whether `pre-send-auto` auto-submits after a verified drop |
 | `cooldownMs` | `number` | `120000` | `5000` – `3600000` | Minimum cooldown between automatic compactions per session (ms) |
 | `submitStartTimeoutMs` | `number` | `8000` | `1500` – `30000` | Timeout waiting for `/compact` start confirmation (ms) |

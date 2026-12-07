@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { normalizeConfig } from '../../src/shared/config.mjs';
 import { FSM_STATES, createCompactionFsm } from '../../src/sidecar/compaction-fsm.mjs';
 import { createOutboxWal } from '../../src/sidecar/outbox-wal.mjs';
 import { createFakeClock } from '../helpers/fake-clock.mjs';
@@ -272,5 +273,55 @@ describe('unit: compaction FSM safepoint invariants', () => {
     assert.equal(fsm.getSessionState('cid-ring').circuitOpen, true);
     fsm.resumeSession('cid-ring');
     assert.equal(fsm.getSessionState('cid-ring').circuitOpen, false);
+  });
+
+  it('supports maxAutoCompactions=0 (unlimited), guards null/empty coercion, and reconciles handoff + onHandoffRecommended', async (t) => {
+    assert.equal(normalizeConfig({ maxAutoCompactions: 0 }).maxAutoCompactions, 0);
+    assert.equal(normalizeConfig({ maxAutoCompactions: null }).maxAutoCompactions, 2);
+    assert.equal(normalizeConfig({ maxAutoCompactions: '' }).maxAutoCompactions, 2);
+
+    const clock = createFakeClock(4_000_000);
+    const dispatches = [];
+    const wal = createOutboxWal({ clock, persistOutboxWal: false });
+    const fsmUnlim = createCompactionFsm({
+      config: { mode: 'idle-auto', idleGraceMs: 1_000, maxAutoCompactions: 0 },
+      clock,
+      outboxWal: wal,
+      onDispatchCompact: async cid => { dispatches.push(cid); return { ok: true }; },
+    });
+    t.after(() => fsmUnlim.stop());
+
+    fsmUnlim.onTelemetrySnapshot(makeSnap('cid-unlim', { status: 'busy', compactionCount: 6 }));
+    fsmUnlim.onTelemetrySnapshot(makeSnap('cid-unlim', { status: 'idle', compactionCount: 6, lastModifiedTimeMs: clock.now() }));
+    assert.equal(fsmUnlim.getSessionState('cid-unlim').handoffRecommended, false);
+    await clock.advanceAsync(1_000);
+    assert.deepEqual(dispatches, ['cid-unlim']);
+
+    fsmUnlim.setConfig({ ...fsmUnlim.config, mode: 'pre-send-auto' });
+    fsmUnlim.onTelemetrySnapshot(makeSnap('cid-pre', { status: 'idle', compactionCount: 6 }));
+    assert.equal(fsmUnlim.shouldInterceptPreSend('cid-pre'), true);
+    assert.equal(fsmUnlim.getSessionState('cid-pre').handoffRecommended, false);
+
+    const handoffEvents = [];
+    const recDispatches = [];
+    const fsmCap = createCompactionFsm({
+      config: { mode: 'idle-auto', idleGraceMs: 1_000, maxAutoCompactions: 2 },
+      clock,
+      onHandoffRecommended: s => handoffEvents.push(s.cascadeId),
+      onDispatchCompact: async cid => { recDispatches.push(cid); return { ok: true }; },
+    });
+    t.after(() => fsmCap.stop());
+
+    fsmCap.onTelemetrySnapshot(makeSnap('cid-rec', { status: 'busy', compactionCount: 2 }));
+    fsmCap.onTelemetrySnapshot(makeSnap('cid-rec', { status: 'idle', compactionCount: 2, lastModifiedTimeMs: clock.now() }));
+    assert.equal(fsmCap.getSessionState('cid-rec').handoffRecommended, true);
+    assert.deepEqual(handoffEvents, ['cid-rec']);
+
+    fsmCap.setConfig({ ...fsmCap.config, maxAutoCompactions: 0 });
+    assert.equal(fsmCap.getSessionState('cid-rec').handoffRecommended, false);
+    fsmCap.onTelemetrySnapshot(makeSnap('cid-rec', { status: 'busy', compactionCount: 2 }));
+    fsmCap.onTelemetrySnapshot(makeSnap('cid-rec', { status: 'idle', compactionCount: 2, lastModifiedTimeMs: clock.now() }));
+    await clock.advanceAsync(1_000);
+    assert.deepEqual(recDispatches, ['cid-rec']);
   });
 });

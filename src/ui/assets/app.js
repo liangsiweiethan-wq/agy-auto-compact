@@ -16,7 +16,7 @@
       pre_writing: 'Writing', pre_handoff: 'Handoff', pre_custom: 'Custom',
       notifyAuto: 'Notifications enabled', notifyRehydrate: 'Notify on rehydrate', notifyMulti: 'Warn on multi-compaction',
       notifyWatermark: 'Rehydrate watermark', advanced: 'Advanced Settings', idleGraceMs: 'Idle Grace (ms)',
-      maxAuto: 'Max Auto Compactions', autoResend: 'Auto resend buffered prompt',
+      maxAuto: 'Max Auto Compactions (0 = unlimited)', capped: 'Capped', autoResend: 'Auto resend buffered prompt',
       transportMode: 'Transport Mode', persistWal: 'Persist Outbox WAL',
       handoffTitle: 'Handoff Brief & Telemetry', genHandoff: 'Generate Handoff Brief', noBrief: 'Click Generate or compact >=2 times to prepare a brief.',
       outcomesTitle: 'Recent Outcomes', noOutcomes: 'No recent events.', doctorTitle: 'Live Doctor Check',
@@ -36,7 +36,7 @@
       pre_writing: '写作', pre_handoff: '交接', pre_custom: '自定义',
       notifyAuto: '启用通知', notifyRehydrate: '恢复上下文时通知', notifyMulti: '多次压缩交接提醒',
       notifyWatermark: '显示恢复水印', advanced: '高级设置', idleGraceMs: '空闲宽限 (ms)',
-      maxAuto: '最大自动压缩次数', autoResend: '压缩后自动重发草稿',
+      maxAuto: '最大自动压缩次数（0=不限）', capped: '已达上限', autoResend: '压缩后自动重发草稿',
       transportMode: '传输策略', persistWal: '持久化待发 WAL',
       handoffTitle: '交接摘要与遥测', genHandoff: '生成交接摘要', noBrief: '点击生成或在压缩 >=2 次后自动准备交接摘要。',
       outcomesTitle: '近期结果日志', noOutcomes: '暂无记录。', doctorTitle: '实时自检',
@@ -181,12 +181,13 @@
     for (const s of list) {
       const tr = el('tr'), cid = String(s.cascadeId || ''), tdId = el('td'), tdSt = el('td'), tdAct = el('td'), acts = el('div', 'agy-ac-acts');
       tdId.append(btn(s.title ? `${s.title} (${cid.slice(0, 8)})` : cid, 'agy-ac-linkbtn', () => window.sidecar?.ui?.toggleConversation?.(cid), false, 'session-jump'));
-      const gSec = graceSec(s), stLbl = s.fsmState === 'GRACE_WAIT' && gSec > 0 ? `${s.fsmState} · ${t('graceLeft', { s: gSec })}` : (s.fsmState || 'IDLE');
-      tdSt.append(el('span', 'agy-ac-badge', stLbl, { 'data-tone': s.circuitOpen ? 'err' : (s.fsmState === 'GRACE_WAIT' || s.fsmState === 'ARMED' ? 'warn' : 'ok'), 'data-grace-cid': cid }));
+      const mA = Number(state.config?.maxAutoCompactions ?? 2), capped = mA > 0 && (Number(s.compactionCount || 0) >= mA || Boolean(s.handoffRecommended));
+      const fsmSt = s.fsmState || 'IDLE', gSec = graceSec(s), stLbl = fsmSt === 'GRACE_WAIT' && gSec > 0 ? `${fsmSt} · ${t('graceLeft', { s: gSec })}` : (fsmSt === 'IDLE' && capped ? t('capped') : fsmSt);
+      tdSt.append(el('span', 'agy-ac-badge', stLbl, { 'data-tone': s.circuitOpen ? 'err' : (fsmSt === 'GRACE_WAIT' || fsmSt === 'ARMED' || (fsmSt === 'IDLE' && capped) ? 'warn' : 'ok'), 'data-grace-cid': cid }));
       acts.append(btn(t('compact'), 'agy-ac-btn', () => runAction('compactNow', { cascadeId: cid }), true));
-      acts.append(s.fsmState === 'GRACE_WAIT' || s.fsmState === 'ARMED' ? btn(t('cancelGrace'), 'agy-ac-btn', () => runAction('cancelGrace', { cascadeId: cid })) : btn(t('whenIdle'), 'agy-ac-btn', () => runAction('armWhenIdle', { cascadeId: cid })));
+      acts.append(fsmSt === 'GRACE_WAIT' || fsmSt === 'ARMED' ? btn(t('cancelGrace'), 'agy-ac-btn', () => runAction('cancelGrace', { cascadeId: cid })) : btn(t('whenIdle'), 'agy-ac-btn', () => runAction('armWhenIdle', { cascadeId: cid })));
       acts.append(btn(s.paused ? t('resume') : t('pause'), 'agy-ac-btn', () => runAction(s.paused ? 'resumeSession' : 'pauseSession', { cascadeId: cid })));
-      if (Number(s.compactionCount || 0) >= Number(state.config?.maxAutoCompactions ?? 2)) acts.append(btn(t('genHandoff'), 'agy-ac-btn', () => runAction('generateHandoff', { cascadeId: cid })));
+      if (capped) acts.append(btn(t('genHandoff'), 'agy-ac-btn', () => runAction('generateHandoff', { cascadeId: cid })));
       tdAct.append(acts);
       tr.append(tdId, el('td', '', fmtUsage(s)), tdSt, el('td', '', String(s.compactionCount || 0)), tdAct);
       tbody.append(tr);
@@ -222,7 +223,7 @@
     card.append(head);
     const grid = el('div', 'agy-ac-grid'), mkField = (l, n) => { const f = el('label', 'agy-ac-field'); f.append(el('span', 'agy-ac-muted', l), n); return f; };
     const mkSel = (opts, val, tid, fn, fnL = x => x) => { const s = el('select', 'agy-ac-in', '', { 'data-testid': 'agy-ac-cfg-' + tid }); for (const o of opts) { const [v, lbl] = Array.isArray(o) ? [o[0], t(o[1])] : [o, fnL(o)], op = el('option', '', lbl, { value: v }); op.selected = val === v; s.append(op); } s.addEventListener('change', () => fn(s.value)); return s; };
-    const mkNum = (val, at, tid, fn) => { const i = el('input', 'agy-ac-in', '', { type: 'number', ...at, ...(tid ? { 'data-testid': 'agy-ac-cfg-' + tid } : {}) }); i.value = String(val); i.addEventListener('input', () => fn(Number(i.value))); return i; };
+    const mkNum = (val, at, tid, fn) => { const i = el('input', 'agy-ac-in', '', { type: 'number', ...at, ...(tid ? { 'data-testid': 'agy-ac-cfg-' + tid } : {}) }); i.value = String(val); i.addEventListener('input', () => fn(i.value.trim() === '' ? NaN : Number(i.value))); return i; };
     const mkChk = (lbl, val, fn) => { const l = el('label', 'agy-ac-check'), c = el('input', '', '', { type: 'checkbox' }); c.checked = Boolean(val); c.addEventListener('change', () => fn(c.checked)); l.append(c, el('span', '', lbl)); return l; };
 
     grid.append(
@@ -251,7 +252,7 @@
     advGrid.style.marginTop = '8px'; advChks.style.marginTop = '8px';
     advGrid.append(
       mkField(t('idleGraceMs'), mkNum(cfg.idleGraceMs ?? 15000, { min: '3000', max: '120000', step: '1000' }, '', v => scheduleSave({ idleGraceMs: v || 15000 }))),
-      mkField(t('maxAuto'), mkNum(cfg.maxAutoCompactions ?? 2, { min: '1', max: '10' }, '', v => scheduleSave({ maxAutoCompactions: v || 2 }))),
+      mkField(t('maxAuto'), mkNum(cfg.maxAutoCompactions ?? 2, { min: '0', max: '10' }, '', v => scheduleSave({ maxAutoCompactions: Number.isFinite(v) ? v : 2 }))),
       mkField(t('transportMode'), mkSel(TRANSPORTS, cfg.transportMode || 'auto', 'transport', v => scheduleSave({ transportMode: v }))),
     );
     advChks.append(mkChk(t('autoResend'), cfg.autoResend ?? false, v => scheduleSave({ autoResend: v })), mkChk(t('persistWal'), cfg.persistOutboxWal ?? true, v => scheduleSave({ persistOutboxWal: v })));
@@ -261,7 +262,7 @@
 
   function renderTelemetryCard() {
     const card = el('section', 'agy-ac-card'), row = el('div', 'agy-ac-row'), acts = el('div', 'agy-ac-acts');
-    const sessions = asArr(state.sessions), targetCid = (sessions.find(s => Number(s.compactionCount || 0) >= 2) || sessions[0])?.cascadeId || '';
+    const mA = Number(state.config?.maxAutoCompactions ?? 2), sessions = asArr(state.sessions), targetCid = ((mA > 0 && sessions.find(s => Number(s.compactionCount || 0) >= mA)) || sessions[0])?.cascadeId || '';
     acts.append(
       btn(t('genHandoff'), 'agy-ac-btn', () => runAction('generateHandoff', { cascadeId: targetCid }), true, 'gen-handoff'),
       btn(t('copy'), 'agy-ac-btn', async b => { if (!handoffText) return; try { await navigator.clipboard?.writeText?.(handoffText); b.textContent = t('copied'); } catch {} }, false, 'copy-handoff'),

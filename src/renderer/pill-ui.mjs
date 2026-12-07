@@ -2,7 +2,7 @@ import { CI, cT, dLoc, FM, FP, fPill, G, HB, isA, isBusy, isF, qA, qS, rd, sT, T
 
 const PX = 'agy-ac-', TID = 'data-testid', ROOT = 'data-agy-ac-root', RSEL = `[${ROOT}="1"]`, DR = 'data-role', GR = 'graceRemainingMs', GW = 'GRACE_WAIT',
   CMAP = { $: PX, '@': `.${PX}dot[data-state=`, '~': 'background:', '!': 'border-color:', '^': 'padding:', '&': 'cursor:pointer', '?': 'var(--', '%': 'border-radius:', '*': 'color:inherit', '<': '#0000' },
-  CSS = '.$pill,.$box,.$btn,.$in{border:1px solid ?border,#8884);%6px;font-size:11px}.$pill,.$row,.$acts,.$box{display:flex;gap:5px}.$pill,.$row,.$acts{align-items:center;flex-wrap:wrap}.$pill,.$box{margin:2px}.$pill{display:inline-flex;^3px 8px;%99px;~?card,<)}.$dot{width:7px;height:7px;%50%;~#888}@GRACE_WAIT],@ARMED]{~#f90}@COMPACTING],@DISPATCHING],@SETTLING]{~#26e}@CIRCUIT_OPEN]{~#e44}@IDLE]{~#1a7}.$box{flex-direction:column;^7px;~?card,#8881)}.$box[data-tone=warn]{!#f90}.$row{justify-content:space-between}.$btn,.$link{~0;*; &}.$btn{^2px 7px}.$btn[data-primary=true]{~?primary,#26e);color:#fff;border:0}.$link{border:0;font:inherit;^0 3px;text-decoration:underline}.$link[disabled]{opacity:.45;cursor:default}.$in{~?background,<);*;^2px 6px;min-width:52px}.$wide{flex:1 1 130px}'.replace(/[$@~!^&?%*<]/g, m => CMAP[m]),
+  CSS = '.$pill,.$box,.$btn,.$in{border:1px solid ?border,#8884);%6px;font-size:11px}.$pill,.$row,.$acts,.$box{display:flex;gap:5px}.$pill,.$row,.$acts{align-items:center;flex-wrap:wrap}.$pill,.$box{margin:2px}.$pill{display:inline-flex;^3px 8px;%99px;~?card,<)}.$dot{width:7px;height:7px;%50%;~#888}@GRACE_WAIT],@ARMED],@CAPPED]{~#f90}@COMPACTING],@DISPATCHING],@SETTLING]{~#26e}@CIRCUIT_OPEN]{~#e44}@IDLE]{~#1a7}.$box{flex-direction:column;^7px;~?card,#8881)}.$box[data-tone=warn]{!#f90}.$row{justify-content:space-between}.$btn,.$link{~0;*; &}.$btn{^2px 7px}.$btn[data-primary=true]{~?primary,#26e);color:#fff;border:0}.$link{border:0;font:inherit;^0 3px;text-decoration:underline}.$link[disabled]{opacity:.45;cursor:default}.$in{~?background,<);*;^2px 6px;min-width:52px}.$wide{flex:1 1 130px}'.replace(/[$@~!^&?%*<]/g, m => CMAP[m]),
   PRES = 'none,coding,research,writing,handoff,custom'.split(','), MODES = 'idle-auto,pre-send-auto,confirm,off'.split(','), ST = { COMPACTING: 'cp', DISPATCHING: 'dp', SETTLING: 'st', ARMED: 'ar' }, ci = id => G.clearInterval(id), cl = Math.ceil, oid = x => x?.id || x?.clientMessageId, isOwn = n => !!(n && (n.getAttribute?.(ROOT) === '1' || n.closest?.(RSEL) || n.parentElement?.closest?.(RSEL)));
 
 function mkUi({ document: doc = G.document, window: win = G.window, navigator: nav = G.navigator, MutationObserverCtor: MO = G.MutationObserver, composer, onAction = () => {}, onSaveConfig = () => {}, onOpenAuxPane = () => {}, getSnapshotState = () => ({}) } = {}) {
@@ -26,7 +26,7 @@ function mkUi({ document: doc = G.document, window: win = G.window, navigator: n
         uTxt = fPill((isF(s.usedTokens) || isF(s.usedPercent)) ? s : (ar ? { usedPercent: +ar[1] } : null)),
         fsm = s.fsmState || 'IDLE', busy = isBusy(fsm),
         gS = () => isF(s.graceExpiresAt) ? Math.max(0, cl((s.graceExpiresAt - Date.now()) / 1000)) : (s[GR] > 0 ? cl(s[GR] / 1000) : 0),
-        gSec = gS(), ob = outbox.filter(x => (!cid || x.originCascadeId === cid || x[CI] === cid) && x.status !== 'sent'), o0 = ob[0], cc = +(s.compactionCount || 0), mA = +(c.maxAutoCompactions ?? 2),
+        gSec = gS(), ob = outbox.filter(x => (!cid || x.originCascadeId === cid || x[CI] === cid) && x.status !== 'sent'), o0 = ob[0], cc = +(s.compactionCount || 0), mA = +(c.maxAutoCompactions ?? 2), capped = mA > 0 && (cc >= mA || !!s.handoffRecommended),
         sig = [cid, uTxt, fsm, gSec, s.circuitOpen, s.paused, ob.length, oid(o0), o0?.status, cc, s.handoffRecommended, c.mode, c.language, mA, sO, cf?.[CI], ts].join('|');
       if (!force && sig === lSig && qs(par, 'pill')) return;
       lSig = sig; stG();
@@ -46,7 +46,7 @@ function mkUi({ document: doc = G.document, window: win = G.window, navigator: n
       show('outbox-banner', ob.length, b => {
         rc(b, mk('div', '', `${t('ot', { count: ob.length })} · ${String(o0.textPreview || o0.text || '').slice(0, 50)}`), acts(...[['rt', 'retry'], ['re', 'restore'], ['dc', 'discard']].map(([k, n]) => btn(t(k), 'outbox-' + n, () => ac(n + 'Outbox', { itemId: oid(o0), item: o0 })))));
       }, 1);
-      show('handoff-banner', cc >= mA || s.handoffRecommended, b => {
+      show('handoff-banner', capped, b => {
         rc(b, row(t('hw', { count: cc || mA }), btn(t('ch'), 'copy-handoff', e => { if (s[HB]) nav?.clipboard?.writeText?.(s[HB])?.then?.(() => { e[TC] = t('cd'); }, () => {}); else ac('generateHandoff', { copy: 1 }); })));
       }, 1);
       show('confirm', cf?.[CI] === cid, b => {
@@ -61,8 +61,8 @@ function mkUi({ document: doc = G.document, window: win = G.window, navigator: n
         rc(b, row(t('ml'), mS), row(t('tl'), acts(pN, '%/', tN, 'k')), row(t('gl'), gN), row(t('fp'), fS, fI), acts(btn(t('sv'), 'save-btn', () => onSaveConfig({ mode: mS.value, percentThreshold: +pN.value || 60, tokenThreshold: (+tN.value || 240) * 1000, idleGraceMs: (+gN.value || 15) * 1000, [FP]: fS.value, [FM]: fI.value }), 1), btn(t('oa'), 'open-aux', () => onOpenAuxPane()), btn(t('cl'), 'close-settings', () => { sO = 0; r1(); })));
       });
       show('pill', 1, pill => {
-        const dot = c.mode === 'off' ? 'OFF' : s.circuitOpen ? 'CIRCUIT_OPEN' : fsm,
-          stTxt = c.mode === 'off' ? t('mO') : s.circuitOpen ? t('co') : s.paused ? t('pa') : fsm === GW ? gs(gSec) : (ST[fsm] ? t(ST[fsm]) : ''),
+        const dot = c.mode === 'off' ? 'OFF' : s.circuitOpen ? 'CIRCUIT_OPEN' : (!s.paused && capped && fsm === 'IDLE' ? 'CAPPED' : fsm),
+          stTxt = c.mode === 'off' ? t('mO') : s.circuitOpen ? t('co') : s.paused ? t('pa') : fsm === GW ? gs(gSec) : (ST[fsm] ? t(ST[fsm]) : (capped ? t('hd') : '')),
           kids = [mk('span', 'dot', '', '', { [DR]: 'dot', 'data-state': dot }), mk('span', '', uTxt, 'usage')];
         if (stTxt) kids.push(mk('span', '', stTxt, '', { [DR]: 'status' }));
         const add = (k, id, a, dis) => kids.push(btn(t(k), id + '-btn', () => ac(a), 0, 'link', dis));

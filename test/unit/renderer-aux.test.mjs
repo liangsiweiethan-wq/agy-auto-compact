@@ -305,4 +305,30 @@ describe('unit: renderer bundle & aux-server', () => {
     assert.equal(actRes.status, 200);
     assert.equal(actions[0].action, 'compactNow');
   });
+
+  it('shows CAPPED dot and handoff banner at cap, and IDLE without banner when maxAutoCompactions=0', () => {
+    const { sandbox, doc } = createVmEnv({
+      mode: 'idle-auto',
+      usage: { usedPercent: 72, usedTokens: 360_000, maxTokens: 500_000 },
+    });
+    sandbox.__agyAutoCompact.applyState({
+      config: { maxAutoCompactions: 2, language: 'en' },
+      sessions: { 'conv-1': { cascadeId: 'conv-1', usedPercent: 72, usedTokens: 360_000, maxTokens: 500_000, compactionCount: 2, fsmState: 'IDLE' } },
+    });
+    assert.equal(doc.querySelector('[data-role="dot"]').getAttribute('data-state'), 'CAPPED');
+    assert.equal(doc.querySelector('[data-role="status"]').textContent, 'Capped');
+    assert.ok(doc.querySelector('[data-testid="agy-ac-handoff-banner"]'));
+
+    sandbox.__agyAutoCompact.applyState({ config: { maxAutoCompactions: 2, language: 'zh' } });
+    assert.equal(doc.querySelector('[data-role="status"]').textContent, '已达上限');
+
+    sandbox.__agyAutoCompact.applyState({
+      config: { maxAutoCompactions: 0, language: 'en' },
+      sessions: { 'conv-1': { cascadeId: 'conv-1', usedPercent: 72, usedTokens: 360_000, maxTokens: 500_000, compactionCount: 5, fsmState: 'IDLE', handoffRecommended: false } },
+    });
+    assert.equal(doc.querySelector('[data-role="dot"]').getAttribute('data-state'), 'IDLE');
+    assert.equal(doc.querySelector('[data-testid="agy-ac-handoff-banner"]'), null);
+    assert.equal(doc.querySelector('[data-role="status"]'), null);
+    sandbox.__agyAutoCompact.dispose();
+  });
 });

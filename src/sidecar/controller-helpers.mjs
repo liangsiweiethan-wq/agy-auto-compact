@@ -1,9 +1,10 @@
+import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveEffectiveFocusPrompt } from '../shared/config.mjs';
 import { formatUsageText } from '../shared/util.mjs';
 import { generateHandoffBrief } from './diagnostics.mjs';
-import { abortDeferredWalAction } from './fsm-helpers.mjs';
+import { abortDeferredWalAction, isAutoCompactionCapped } from './fsm-helpers.mjs';
 
 const MAX_LOG_BYTES = 256 * 1024;
 
@@ -30,13 +31,30 @@ export function createSidecarLogger(dataDir) {
   };
 }
 
+export function notifyCapReached(config, session, env = process.env) {
+  if (process.platform !== 'darwin') return;
+  if (config?.notifications?.enabled === false || config?.notifications?.onMultiCompaction === false) return;
+  if (env?.AGY_AUTO_COMPACT_NO_NOTIFY === '1' || env?.NODE_TEST_CONTEXT) return;
+  const cap = Number(config?.maxAutoCompactions || 0);
+  if (!(cap > 0)) return;
+  const rawTitle = String(session?.lastSnapshot?.title || session?.title || '').replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim();
+  const label = rawTitle ? rawTitle.slice(0, 48) : (String(session?.cascadeId || '').slice(0, 8) || 'session');
+  const title = 'AGY Auto Compact';
+  const body = `Session ${label} reached ${cap} auto-compactions; handoff recommended.`;
+  const script = 'on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run';
+  try {
+    execFile('osascript', ['-e', script, title, body], { timeout: 3000 }, () => {})?.unref?.();
+  } catch {}
+}
+
 export function buildSessionViews({ telemetryStore, fsm, outboxWal, config }) {
   const out = {};
   for (const snap of telemetryStore.listSnapshots()) {
     const f = fsm.getSessionState(snap.cascadeId);
     const q = outboxWal.getQueue(snap.cascadeId);
     const compCount = f?.compactionCount ?? snap.compactionCount;
-    const handoffRec = Boolean(f?.handoffRecommended || compCount >= config.maxAutoCompactions);
+    const handoffRec = isAutoCompactionCapped(compCount, config.maxAutoCompactions)
+      || (Number(config.maxAutoCompactions) > 0 && Boolean(f?.handoffRecommended));
     out[snap.cascadeId] = {
       cascadeId: snap.cascadeId,
       title: snap.title,

@@ -111,6 +111,19 @@ export function isGraceEligible(session, snap, config) {
   return hitsThreshold(snap, config).hit;
 }
 
+export const isAutoCompactionCapped = (count, maxAutoCompactions) => (
+  Number(maxAutoCompactions) > 0 && Number(count || 0) >= Number(maxAutoCompactions)
+);
+
+export function reconcileHandoffFlags(sessions, config) {
+  for (const s of sessions.values()) {
+    const count = Math.max(s.localCompactionCount, Number(s.lastSnapshot?.compactionCount || 0));
+    if (!isAutoCompactionCapped(count, config.maxAutoCompactions)) {
+      s.handoffRecommended = false;
+    }
+  }
+}
+
 export function formatSessionFsmView(s, config, now, shouldIntercept) {
   if (!s) return null;
   const snap = s.lastSnapshot;
@@ -131,7 +144,8 @@ export function formatSessionFsmView(s, config, now, shouldIntercept) {
     maxAutoCompactions: config.maxAutoCompactions,
     shouldInterceptPreSend: shouldIntercept,
     pendingConfirm: s.pendingConfirm ? { ...s.pendingConfirm } : null,
-    handoffRecommended: s.handoffRecommended || compactionCount >= config.maxAutoCompactions,
+    handoffRecommended: isAutoCompactionCapped(compactionCount, config.maxAutoCompactions)
+      || (Number(config.maxAutoCompactions) > 0 && Boolean(s.handoffRecommended)),
     lastOutcome: s.lastOutcome,
   };
 }
@@ -154,7 +168,7 @@ export function applySettleEvaluation(s, job, config) {
     s.circuitOpen = false;
     s.hysteresisLatched = !hasUsageDroppedBelowHysteresis(afterUsage, config);
     s.localCompactionCount = Math.max(s.localCompactionCount + 1, count);
-    if (s.localCompactionCount >= config.maxAutoCompactions) s.handoffRecommended = true;
+    if (isAutoCompactionCapped(s.localCompactionCount, config.maxAutoCompactions)) s.handoffRecommended = true;
     return { dropped: true, evalRes };
   }
   s.circuitOpen = true;
@@ -254,7 +268,7 @@ export function findNextWakePlan(
           onPreSendAborted?.(other, reason);
           continue;
         }
-        if (count >= config.maxAutoCompactions) {
+        if (isAutoCompactionCapped(count, config.maxAutoCompactions)) {
           recordHandoff?.(other);
           clearArmAndGraceFields(other, { nextState: FSM_STATES.IDLE });
           onPreSendAborted?.(other, 'max-auto-compactions-reached');
@@ -271,7 +285,7 @@ export function findNextWakePlan(
     }
 
     if (canTriggerIdleAuto(other, snap, null, config, now)) {
-      if (count >= config.maxAutoCompactions) {
+      if (isAutoCompactionCapped(count, config.maxAutoCompactions)) {
         recordHandoff?.(other);
         clearArmAndGraceFields(other, { nextState: FSM_STATES.IDLE });
         continue;

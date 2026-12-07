@@ -155,8 +155,10 @@ export function computeModelUsage(record, now) {
   }
 
   const models = [...perModel.values()].map(m => ({ ...m, isCurrent: m.key === lastKey }));
-  const modelCompactions = models.reduce((s, m) => s + m.compactions, 0);
-  const compactionCount = Math.max(record.checkpointSteps.length, modelCompactions);
+  const modelCompactions = models.reduce((max, m) => Math.max(max, m.compactions), 0);
+  const compactionCount = record.checkpointSteps.length > 0
+    ? record.checkpointSteps.length
+    : modelCompactions;
 
   const planners = models.filter(m => m.role === 'planner');
   const primary = hasOrchestrator ? (planners.at(-1) || lastGen) : lastGen;

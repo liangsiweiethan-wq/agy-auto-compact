@@ -66,7 +66,7 @@ export function evaluateGraceExpiry(s, { clock, config, count, isGraceOk, isStop
     onReset();
     return;
   }
-  if (count >= config.maxAutoCompactions) {
+  if (Number(config.maxAutoCompactions) > 0 && count >= config.maxAutoCompactions) {
     onReset();
     onHandoff();
     return;

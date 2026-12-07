@@ -190,6 +190,21 @@ describe('unit: telemetry-store, context-calc, and LS deadline/retry', () => {
     }, 1_000_000);
     assert.equal(usage.modelName, 'Claude-Opus', 'Must select latest planner generation even when latest gen is execution');
     assert.equal(usage.usedTokens, 302_000);
+
+    // Multi-model Plan-Execute single compaction must NOT double-count across planner models
+    const mkPlanner = (model, tokens, idx) => normalizeLsGeneration({
+      stepIndices: [idx],
+      plannerConfig: { planExecuteConfig: { executionModel: 'Gemini-Flash' } },
+      chatModel: { model, usage: { inputTokens: 1000, cacheReadTokens: tokens - 1000 }, chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 500_000 } } },
+    }, idx);
+    const peGens = [
+      mkPlanner('gemini-4-neon', 260_000, 1),
+      mkPlanner('gemini-4-hydrogen', 280_000, 2),
+      mkPlanner('gemini-4-neon', 60_000, 11),
+      mkPlanner('gemini-4-hydrogen', 70_000, 12),
+    ];
+    assert.equal(computeModelUsage({ isPlanExecute: true, generations: peGens, checkpointSteps: [{ stepIndex: 10 }], latestCheckpoint: { stepIndex: 10 } }, 1_000_000).compactionCount, 1);
+    assert.equal(computeModelUsage({ isPlanExecute: true, generations: peGens, checkpointSteps: [], latestCheckpoint: null }, 1_000_000).compactionCount, 1);
   });
 
   it('telemetryStore re-reads in-place tail mutation, passes annotations, retries deadline-skipped dirty targets, and validates protobuf/CDP edge cases', async (t) => {

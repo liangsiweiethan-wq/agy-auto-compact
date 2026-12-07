@@ -4,9 +4,9 @@ import {
   abortDeferredWalAction, applySettleEvaluation, canTriggerIdleAuto, clearAllSessionTimers,
   clearArmAndGraceFields, clearTimerField, createCompactJob, createSessionRecord,
   enterGraceWaitState, evaluateGraceExpiry, findNextWakePlan, formatSessionFsmView,
-  FSM_STATES, hitsThreshold, isActiveCompactingState, isCleanTermination,
+  FSM_STATES, hitsThreshold, isActiveCompactingState, isAutoCompactionCapped, isCleanTermination,
   isGraceEligible, isPostCompactMetricSettled, markQueuedOutboxNeedsManual,
-  MAX_RECENT_OUTCOMES, resetGraceWaitToIdle, resetModeOffSessions,
+  MAX_RECENT_OUTCOMES, reconcileHandoffFlags, resetGraceWaitToIdle, resetModeOffSessions,
   scheduleCooldownTimer, scheduleTimerField, updateBootAndBusyState,
 } from './fsm-helpers.mjs';
 
@@ -19,6 +19,7 @@ export function createCompactionFsm({
   onDispatchCompact = null,
   onResendOutbox = null,
   onBeforeSettle = null,
+  onHandoffRecommended = null,
   onStateChange = null,
 } = {}) {
   let config = normalizeConfig(initialConfig);
@@ -49,6 +50,7 @@ export function createCompactionFsm({
     if (!s.handoffRecommended) {
       s.handoffRecommended = true;
       recordOutcome(s, { status: 'handoff-recommended', reason: 'max-auto-compactions-reached' });
+      try { onHandoffRecommended?.(s); } catch {}
       notify();
     }
   };
@@ -208,7 +210,7 @@ export function createCompactionFsm({
 
   return {
     get config() { return config; },
-    setConfig(nextConfig) { config = normalizeConfig(nextConfig); if (config.mode === 'off') resetModeOffSessions(sessions, clock, onPreSendAborted, outboxWal); notify(); },
+    setConfig(nextConfig) { config = normalizeConfig(nextConfig); if (config.mode === 'off') resetModeOffSessions(sessions, clock, onPreSendAborted, outboxWal); reconcileHandoffFlags(sessions, config); notify(); },
     onTelemetrySnapshot(snap) {
       if (stopped || !snap?.cascadeId) return;
       const now = clock.now();
@@ -236,7 +238,7 @@ export function createCompactionFsm({
         if (s.state !== FSM_STATES.ARMED) return;
       }
       if (!canTriggerIdleAuto(s, snap, prevStatus, config, now)) return;
-      if (effectiveCompactions(s, snap) >= config.maxAutoCompactions) {
+      if (isAutoCompactionCapped(effectiveCompactions(s, snap), config.maxAutoCompactions)) {
         markHandoffOnce(s);
         return;
       }
@@ -301,7 +303,7 @@ export function createCompactionFsm({
       if (s.paused || s.bypassOnce || s.circuitOpen || s.hysteresisLatched) return false;
       if (s.state !== FSM_STATES.IDLE && s.state !== FSM_STATES.ARMED) return false;
       if (!hitsThreshold(s.lastSnapshot, config).hit) return false;
-      if (config.mode === 'pre-send-auto' && effectiveCompactions(s, s.lastSnapshot) >= config.maxAutoCompactions) {
+      if (config.mode === 'pre-send-auto' && isAutoCompactionCapped(effectiveCompactions(s, s.lastSnapshot), config.maxAutoCompactions)) {
         markHandoffOnce(s);
         return false;
       }
