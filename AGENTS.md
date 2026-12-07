@@ -39,7 +39,7 @@ This repository implements **AGY Auto Compact (`agy-auto-compact`)**, a zero-dep
 - `src/sidecar/` — LS Connect-RPC client, protobuf decoder, read-only SQLite fallback, telemetry store, transactional outbox WAL, compaction FSM, adaptive dual-transport dispatcher, CDP client & bridge.
 - `src/renderer/` — Modular browser ES sources (`i18n`, `composer-adapter`, `pill-ui`, `bridge-client`) + `bundle.mjs` IIFE assembler.
 - `src/ui/` — Loopback-only Aux Pane HTTP server (`aux-server.mjs`) & `SafeContentFrame`-compatible assets.
-- `src/hook/` — Modular `PreInvocation` post-compact rehydration & desktop notice hook.
+- `src/hook/` — Thin fail-open `PreInvocation` delegate (`pre-invocation.mjs` -> sibling `agy-context`, `hooks.json` `enabled: false` by default).
 - `sidecars/auto-compact/` — Sidecar manifest (`sidecar.json`) and entrypoint (`main.mjs`).
 - `scripts/` — `check.mjs`, `doctor.mjs`, `privacy-scan.mjs`, `install.mjs`, `uninstall.mjs`.
 - `test/` — `unit/`, `contract/`, and `fault-injection/` suites (`node:test` + `node:assert/strict`).

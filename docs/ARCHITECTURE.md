@@ -7,7 +7,7 @@
 | Plugin | Lifecycle Stage | Primary Responsibility | Boundary |
 |---|---|---|---|
 | **`agy-powertools`** | Always-on platform suite | Quota/account management, native UI enhancements, external subagent orchestration | Does **not** manage native Antigravity session `/compact` or resend queueing; `agy-auto-compact` works standalone with zero hard dependency on it |
-| **`agy-auto-compact`** (this repo) | **Pre-Compact & Compaction Dispatch** + **Immediate Post-Compact Rehydrate** | Tracks LS/SQLite SSOT usage, triggers Idle-Safepoint or Pre-Send `/compact`, guarantees zero-loss WAL resend across tab switches, hosts Aux Pane dashboard, and rehydrates user timeline on the first `PreInvocation` after `CHECKPOINT` | Reads/writes only `~/.gemini/antigravity/plugin_data/agy-auto-compact/`; reads `conversations/*.db` and `brain/*/logs/transcript*.jsonl` strictly read-only |
+| **`agy-auto-compact`** (this repo) | **Pre-Compact & Compaction Dispatch** | Tracks LS/SQLite SSOT usage, triggers Idle-Safepoint or Pre-Send `/compact`, guarantees zero-loss WAL resend across tab switches, hosts Aux Pane dashboard, and provides a thin `PreInvocation` delegate to `agy-context` (disabled by default via `hooks.json` `enabled: false`) | Reads/writes `~/.gemini/antigravity/plugin_data/agy-auto-compact/`; reads `conversations/*.db` strictly read-only |
 | **`agy-transcript-search`** | **On-Demand Historical Retrieval** | Read-only SQLite FTS5 & ReDoS-safe regex search across full conversation history (`<= 4096` UTF-8 bytes/call) | Referenced by the `PreInvocation` rehydration prompt when deeper pre-compact details are needed |
 
 ---
@@ -27,7 +27,7 @@ flowchart LR
   DISP -->|Verified landing -> shredAndUnlink| WAL
   FSM -->|Push lightweight state diff| CDP
   TEL -->|Read-only state & doctor metrics| AUX["Aux Pane HTTP Server (src/ui/aux-server.mjs)"]
-  HOOK["PreInvocation Hook (src/hook/pre-invocation.mjs)"] -->|Reads transcript.jsonl + config.json RO; writes rehydrate-state| TR["Transcript Logs + Legacy State Fallback"]
+  HOOK["PreInvocation Delegate (src/hook/pre-invocation.mjs, disabled by default)"] -->|When rehydrateEnabled !== false| CTX["Sibling agy-context/src/guard/cli.mjs"]
 ```
 
 ---
@@ -78,6 +78,6 @@ stateDiagram-v2
 - `src/sidecar/` — `protobuf.mjs`, `sqlite-reader.mjs`, `ls-client.mjs`, `telemetry-store.mjs`, `outbox-wal.mjs`, `compaction-fsm.mjs`, `dispatch-transport.mjs`, `cdp-client.mjs`, `cdp-bridge.mjs`
 - `src/renderer/` — `i18n.mjs`, `composer-adapter.mjs`, `pill-ui.mjs`, `bridge-client.mjs`, `bundle.mjs`
 - `src/ui/` — `aux-server.mjs`, `assets/{index.html,app.css,app.js}`
-- `src/hook/` — `workspace-context.mjs`, `transcript-scan.mjs`, `rehydrate.mjs`, `pre-invocation.mjs`
+- `src/hook/` — `pre-invocation.mjs` (thin fail-open delegate to sibling `agy-context`, disabled by default via `hooks.json` `enabled: false`)
 - `sidecars/auto-compact/` — `sidecar.json`, `main.mjs`
 - `scripts/` — `install-guard.mjs`, `install-fs.mjs`, `install.mjs`, `uninstall.mjs`, `privacy-rules.mjs`, `privacy-scan.mjs`, `check.mjs`, `doctor.mjs`

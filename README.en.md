@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | [Architecture](./docs/ARCHITECTURE.md) | [Security & Privacy](./SECURITY.md) | [Changelog](./CHANGELOG.md)
 
-A zero-dependency, full-stack Antigravity v2 (`>= 2.38.0`) companion plugin that runs standalone (or alongside `agy-powertools` and `agy-transcript-search`), uniting **SSOT telemetry**, **idle-safepoint & pre-send auto `/compact`**, a **transactional WAL outbox for zero-loss cross-tab resend**, an **official Aux Pane dashboard**, and **lean `PreInvocation` post-compaction rehydration**.
+A zero-dependency, full-stack Antigravity v2 (`>= 2.38.0`) companion plugin that runs standalone (or alongside `agy-powertools` and `agy-context`), uniting **SSOT telemetry**, **idle-safepoint & pre-send auto `/compact`**, a **transactional WAL outbox for zero-loss cross-tab resend**, an **official Aux Pane dashboard**, and a **lightweight `PreInvocation` delegate (disabled by default in favor of `agy-context`)**.
 
 ---
 
@@ -84,7 +84,7 @@ Restart Antigravity after installing or extracting.
 
 **Upgrading from v1 (`agy-powertools-mods-auto-compact` & `agy-context-guard`)**:
 - First launch automatically imports `../agy-powertools-mods-auto-compact/config.json` (upgrading `postIdleMetricWaitMs <= 3000` to `6000`, translating legacy `mode: "auto"` to `"pre-send-auto"`, and setting `schemaVersion: 2`).
-- The hook reads `../agy-context-guard/state/<cid>.json` once read-only so active sessions never double-rehydrate; disable the legacy hook plugin cleanly with:
+- Legacy `../agy-context-guard/state/<cid>.json` migration and `PreInvocation` post-compact rehydration are now handled by the sibling `agy-context` plugin (which also deduplicates `[AGY-AUTO-COMPACT REHYDRATE` markers); disable the legacy hook plugin cleanly with:
   ```bash
   agy plugin disable agy-context-guard && chmod 600 ~/.gemini/config/config.json
   ```
@@ -141,13 +141,13 @@ Stored at `~/.gemini/antigravity/plugin_data/agy-auto-compact/config.json` (edit
 | `persistOutboxWal` | `boolean` | `true` | `true` \| `false` | Persist queued drafts as `0o600` WAL files (`false` keeps RAM-only) |
 | `focusPreset` | `string` | `"none"` | `"none"` \| `"coding"` \| `"research"` \| `"writing"` \| `"handoff"` \| `"custom"` | Compaction focus preset |
 | `focusPrompt` | `string` | `""` | up to 500 chars | Custom focus text when `focusPreset` is `"custom"` |
-| `rehydrateEnabled` | `boolean` | `true` | `true` \| `false` | Enable built-in `PreInvocation` post-compact rehydration and hook notices (set `false` when coexisting with `agy-context`) |
-| `notifications.enabled` | `boolean` | `true` | `true` \| `false` | Master toggle for hook desktop notifications |
-| `notifications.onRehydrate` | `boolean` | `true` | `true` \| `false` | Notify after post-compact rehydration |
-| `notifications.onMultiCompaction` | `boolean` | `true` | `true` \| `false` | Include new-session alert at `>= 2` compactions |
-| `notifications.onWatermark` | `boolean` | `false` | `true` \| `false` | Desktop alerts at 150k/280k/400k tiers (off by default in v2) |
-| `reanchorNote` | `string` | `""` | up to 2000 chars | Local inline override for the `PreInvocation` post-compact state anchor |
-| `reanchorFile` | `string` | `""` | up to 512 chars | Local file override for the `PreInvocation` post-compact state anchor |
+| `rehydrateEnabled` | `boolean` | `true` | `true` \| `false` | Allow `PreInvocation` delegation when `hooks.json` `enabled: false` is removed (keep disabled alongside `agy-context`) |
+| `notifications.enabled` | `boolean` | `true` | `true` \| `false` | Hook notification toggle (forwarded as `AGY_CONTEXT_NO_NOTIFY=1` when delegating) |
+| `notifications.onRehydrate` | `boolean` | `true` | `true` \| `false` | Legacy config option (now handled by `agy-context`) |
+| `notifications.onMultiCompaction` | `boolean` | `true` | `true` \| `false` | Legacy config option (now handled by `agy-context`) |
+| `notifications.onWatermark` | `boolean` | `false` | `true` \| `false` | Legacy config option (now handled by `agy-context`) |
+| `reanchorNote` | `string` | `""` | up to 2000 chars | Legacy config option (now handled via `agy-context/reanchor.local.md`) |
+| `reanchorFile` | `string` | `""` | up to 512 chars | Legacy config option (now handled via `agy-context/reanchor.local.md`) |
 
 ---
 

@@ -163,23 +163,24 @@ describe('contract: Antigravity 2.38.0 host fixtures', () => {
     assert.equal(parsedDb.generations.length, 2);
   });
 
-  it('PreInvocation hook CLI stdin/stdout contract outputs metadata-free injectSteps and fails open', (t) => {
+  it('PreInvocation hook CLI stdin/stdout contract delegates without metadata and fails open', (t) => {
     const tmp = makeTempDir('ac-c-hook-');
     t.after(() => rmSync(tmp, { recursive: true, force: true }));
-    const tpath = join(tmp, 'brain', 'cid-c', '.system_generated', 'logs', 'transcript.jsonl');
-    const pluginData = join(tmp, 'plugin_data', 'agy-auto-compact');
-    mkdirSync(join(tpath, '..'), { recursive: true });
+    const stubCli = join(tmp, 'guard', 'cli.mjs');
+    mkdirSync(join(stubCli, '..'), { recursive: true });
     writeFileSync(
-      tpath,
-      [
-        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nContract task\n</USER_REQUEST>' }),
-        JSON.stringify({ step_index: 1, type: 'CHECKPOINT', content: 'cp' }),
-      ].join('\n') + '\n',
+      stubCli,
+      'export function runGuardHook(raw) {\n'
+      + '  const p = JSON.parse(raw);\n'
+      + '  return { injectSteps: [{ systemMessage: { systemMessage: `Contract task:${p.conversationId}` } }] };\n'
+      + '}\n',
       'utf8',
     );
-    const env = { ...process.env, PLUGIN_DATA: pluginData, AGY_AUTO_COMPACT_NO_NOTIFY: '1' };
+    const pluginData = join(tmp, 'plugin_data', 'agy-auto-compact');
+    mkdirSync(pluginData, { recursive: true });
+    const env = { ...process.env, PLUGIN_DATA: pluginData, AGY_CONTEXT_GUARD_CLI: stubCli, AGY_AUTO_COMPACT_NO_NOTIFY: '1' };
     const res = spawnSync(process.execPath, [HOOK_SCRIPT], {
-      input: JSON.stringify({ conversationId: 'cid-c', transcriptPath: tpath }),
+      input: JSON.stringify({ conversationId: 'cid-c', transcriptPath: '/tmp/t.jsonl' }),
       encoding: 'utf8',
       env,
     });
@@ -187,14 +188,15 @@ describe('contract: Antigravity 2.38.0 host fixtures', () => {
     const parsed = JSON.parse(res.stdout);
     assert.equal(parsed.injectSteps.length, 1);
     assert.equal('metadata' in parsed.injectSteps[0].systemMessage, false);
-    assert.ok(parsed.injectSteps[0].systemMessage.systemMessage.includes('Contract task'));
+    assert.ok(parsed.injectSteps[0].systemMessage.systemMessage.includes('Contract task:cid-c'));
 
-    const res2 = spawnSync(process.execPath, [HOOK_SCRIPT], {
-      input: JSON.stringify({ conversationId: 'cid-c', transcriptPath: tpath }),
+    writeFileSync(join(pluginData, 'config.json'), JSON.stringify({ rehydrateEnabled: false }), 'utf8');
+    const resDisabled = spawnSync(process.execPath, [HOOK_SCRIPT], {
+      input: JSON.stringify({ conversationId: 'cid-c', transcriptPath: '/tmp/t.jsonl' }),
       encoding: 'utf8',
       env,
     });
-    assert.equal(res2.status, 0);
-    assert.deepEqual(JSON.parse(res2.stdout), {});
+    assert.equal(resDisabled.status, 0);
+    assert.deepEqual(JSON.parse(resDisabled.stdout), {});
   });
 });

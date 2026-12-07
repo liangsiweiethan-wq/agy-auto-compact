@@ -17,7 +17,6 @@ import {
   resolveDataDir,
   writeConfigAtomic,
 } from '../../src/shared/config.mjs';
-import { resolvePluginDataDir } from '../../src/hook/transcript-scan.mjs';
 import { runDoctor } from '../../scripts/doctor.mjs';
 import { acquireSingleInstanceLock } from '../../src/shared/lock.mjs';
 import {
@@ -269,7 +268,7 @@ describe('unit: config, util, and lock', () => {
     assert.equal(pending.reason, 'post-compact-estimate');
   });
 
-  it('resolveDataDir and resolvePluginDataDir ignore foreign PLUGIN_DATA directories', () => {
+  it('resolveDataDir ignores foreign PLUGIN_DATA directories', () => {
     const fakeHome = join(tmpdir(), 'ac-foreign-plugin-data-home');
     const expected = join(fakeHome, '.gemini', 'antigravity', 'plugin_data', PLUGIN_ID);
     const foreignPaths = [
@@ -282,18 +281,15 @@ describe('unit: config, util, and lock', () => {
       assert.equal(isForeignPluginDataDir(pluginData, PLUGIN_ID), true);
       const env = { HOME: fakeHome, PLUGIN_DATA: pluginData };
       assert.equal(resolveDataDir({ home: fakeHome, env }), expected);
-      assert.equal(resolvePluginDataDir(env), expected);
     }
 
     const ownPluginData = ['', 'Users', 'u', '.gemini', 'antigravity', 'plugin_data', PLUGIN_ID].join('/');
     assert.equal(isForeignPluginDataDir(ownPluginData, PLUGIN_ID), false);
     assert.equal(resolveDataDir({ home: fakeHome, env: { HOME: fakeHome, PLUGIN_DATA: ownPluginData } }), ownPluginData);
-    assert.equal(resolvePluginDataDir({ HOME: fakeHome, PLUGIN_DATA: ownPluginData }), ownPluginData);
 
     const customDir = '/tmp/custom-ac-data';
     assert.equal(isForeignPluginDataDir(customDir, PLUGIN_ID), false);
     assert.equal(resolveDataDir({ home: fakeHome, env: { HOME: fakeHome, PLUGIN_DATA: customDir } }), customDir);
-    assert.equal(resolvePluginDataDir({ HOME: fakeHome, PLUGIN_DATA: customDir }), customDir);
   });
 
   it('runDoctor reads own config.json even when PLUGIN_DATA points to a foreign plugin', async (t) => {

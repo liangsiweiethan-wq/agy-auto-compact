@@ -29,7 +29,7 @@
 
 ### 2. Hook Safety & Antigravity `2.38.0` Panic Immunity
 
-- `src/hook/pre-invocation.mjs` runs strictly locally on `PreInvocation`, reads `config.json` strictly read-only, writes only `PLUGIN_DATA/rehydrate-state/<cid>.json`, and fails open (`{}` exit `0`).
+- `src/hook/pre-invocation.mjs` is shipped disabled (`enabled: false` in `hooks.json`) by default to avoid no-op hook spawns when `agy-context` owns `PreInvocation`; when enabled (`rehydrateEnabled !== false`), it validates sibling `agy-context/src/guard/cli.mjs` (non-symlink regular file confined inside plugins root) and delegates fail-open (`{}` exit `0`).
 - Emits strictly plain `{ injectSteps: [{ systemMessage: { systemMessage } }] }` with **zero `metadata` field** (`systemMessage.metadata` is banned by `scripts/check.mjs` and `scripts/privacy-scan.mjs` to avoid Antigravity `2.38.0` `proto_utils.go:34` scrub panics).
 - Enforces a hard `<= 12,000` UTF-8 byte ceiling (surrogate-safe binary search) and never dumps source file contents into system messages.
 

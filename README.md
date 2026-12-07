@@ -8,7 +8,7 @@
 - **Idle-Safepoint 空闲安全点自动压缩（默认 `idle-auto`）**：在活跃对话从 `RUNNING` 正常切换回 `IDLE` 且跨过阈值时，展示 15 秒可打断/可延续的可见倒计时（输入即自动 `snooze`），在无损空闲窗口自动完成 `/compact`；当同会话连续压缩达到 `2` 次时自动降级为 Handoff 交接建议，防止上下文持续稀释。
 - **Pre-Send 拦截 + 事务级 WAL 防丢队列**：支持 `pre-send-auto` 与 `confirm` 模式；跨页签切换期间通过 `outbox-wal` 原子持久化草稿、`@file`/`@folder` `ContextScopeItem` 与附件，优先使用服务端 `SendUserCascadeMessage`（`MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE` + 3 态步进落盘校验 + `shredAndUnlink` 覆写销毁），异常时自动回退至 CDP 剪切板事件粘贴与安全校验。
 - **官方 Aux Pane 仪表盘 + 事件驱动轻量胶囊**：通过 `sidecar.json` 注册官方 `SIDECAR_UI_ENTRYPOINT_AUX_PANE` 面板，提供多会话监控、Outbox 恢复队列、统一自动保存设置、Handoff 简报生成与实时 `doctor` 体检；页面内仅通过 `MutationObserver` 挂载轻量 `24.3% · 124k/512k` 胶囊，零 500ms 空闲轮询。
-- **内置 `PreInvocation` 压缩后回水与重锚**：融合原 `agy-context-guard` 能力，在每次原生 `CHECKPOINT` 后仅注入一次 `<= 12,000` UTF-8 字节的纯 `systemMessage`（严禁 `metadata` 字段，免疫 Go `2.38.0` `proto_utils.go:34` panic），附带用户指令时间线、修改路径、仓库规则路径与 `agy-transcript-search_fts` 检索提示。
+- **轻量 `PreInvocation` 委托入口（默认禁用）**：`hooks.json` 默认声明 `"enabled": false` 将压缩后回水与 150k 水位统一交由 `agy-context` 执行以消除空跑进程；仅在显式启用且开启 `rehydrateEnabled` 时作为 fail-open 委托转向同级 `agy-context`（严禁 `metadata` 字段）。
 
 ---
 
@@ -82,7 +82,7 @@ agy plugin enable agy-auto-compact
 
 **从旧版 `agy-powertools-mods-auto-compact` / `agy-context-guard` 升级**：
 - Sidecar 首次启动会自动调用 `migrateLegacyConfigIfNeeded()`，若 `plugin_data/agy-auto-compact/config.json` 尚不存在，则从 `../agy-powertools-mods-auto-compact/config.json` 迁移用户设置（并将过时的 `postIdleMetricWaitMs <= 3000` 自动升级为 `6000`、将旧版 `mode: "auto"` 映射为 `"pre-send-auto"`、写入 `schemaVersion: 2`）。
-- `PreInvocation` Hook 会自动只读继承 `../agy-context-guard/state/<cid>.json` 的断点与压缩次数，可安全停用并移除旧版插件：
+- 历史 `../agy-context-guard/state/<cid>.json` 迁移与 `PreInvocation` 压缩后回水现由同级插件 `agy-context` 统一接管（并在 `agy-context` 内去重 `[AGY-AUTO-COMPACT REHYDRATE` 标记），可安全停用并移除旧版插件：
   ```bash
   agy plugin disable agy-context-guard && chmod 600 ~/.gemini/config/config.json
   ```
@@ -139,13 +139,13 @@ node scripts/uninstall.mjs --purge-data
 | `persistOutboxWal` | `boolean` | `true` | `true` \| `false` | 是否将待续发草稿持久化为 `0o600` WAL（关闭则仅驻留 Sidecar 内存） |
 | `focusPreset` | `string` | `"none"` | `"none"` \| `"coding"` \| `"research"` \| `"writing"` \| `"handoff"` \| `"custom"` | 压缩聚焦模板 |
 | `focusPrompt` | `string` | `""` | 最长 500 字符 | `focusPreset: "custom"` 时的自定义聚焦提示 |
-| `rehydrateEnabled` | `boolean` | `true` | `true` \| `false` | 是否启用内置 `PreInvocation` 压缩后回水与 Hook 通知（与 `agy-context` 并存时可设为 `false` 避免重复注入） |
-| `notifications.enabled` | `boolean` | `true` | `true` \| `false` | Hook 桌面通知总开关 |
-| `notifications.onRehydrate` | `boolean` | `true` | `true` \| `false` | 压缩回水完成通知 |
-| `notifications.onMultiCompaction` | `boolean` | `true` | `true` \| `false` | 达到连续压缩阈值的新建会话提醒 |
-| `notifications.onWatermark` | `boolean` | `false` | `true` \| `false` | 150k/280k/400k 桌面水位通知（v2 默认关闭以减少打扰） |
-| `reanchorNote` | `string` | `""` | 最长 2000 字符 | 本地自定义 `PreInvocation` 压缩后状态锚点文本 |
-| `reanchorFile` | `string` | `""` | 最长 512 字符 | 本地自定义状态锚点文件路径（当 `reanchorNote` 为空时读取） |
+| `rehydrateEnabled` | `boolean` | `true` | `true` \| `false` | 是否允许 `PreInvocation` 委托（需同时移除 `hooks.json` 的 `enabled: false` 才激活；与 `agy-context` 并存时保持默认禁用） |
+| `notifications.enabled` | `boolean` | `true` | `true` \| `false` | Hook 桌面通知总开关（委托时转发 `AGY_CONTEXT_NO_NOTIFY=1`） |
+| `notifications.onRehydrate` | `boolean` | `true` | `true` \| `false` | 历史保留项（现由 `agy-context` 接管） |
+| `notifications.onMultiCompaction` | `boolean` | `true` | `true` \| `false` | 历史保留项（现由 `agy-context` 接管） |
+| `notifications.onWatermark` | `boolean` | `false` | `true` \| `false` | 历史保留项（现由 `agy-context` 接管） |
+| `reanchorNote` | `string` | `""` | 最长 2000 字符 | 历史保留项（现由 `agy-context/reanchor.local.md` 接管） |
+| `reanchorFile` | `string` | `""` | 最长 512 字符 | 历史保留项（现由 `agy-context/reanchor.local.md` 接管） |
 
 ---
 

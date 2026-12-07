@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { resolveForkAncestors } from '../../src/hook/workspace-context.mjs';
 import { initRendererRuntime } from '../../src/renderer/bridge-client.mjs';
 import { buildRendererBundle, pickRendererConfig } from '../../src/renderer/bundle.mjs';
 import {
@@ -229,50 +228,5 @@ describe('unit: renderer bundle pruning, restoreDraft verification, navigation/a
     }), false);
     assert.equal(rt.config.mode, 'confirm');
     assert.equal(rt.getState().session.fsmState, 'GRACE_WAIT');
-  });
-
-  it('resolveForkAncestors enforces workspace/timestamp proof on root_conversation_id and skips truncated heuristics', (t) => {
-    const tmp = makeTempDir('ac-hook-r4-');
-    t.after(() => rmSync(tmp, { recursive: true, force: true }));
-    const brainDir = join(tmp, 'brain');
-    const rootPath = join(brainDir, 'cid-root', '.system_generated', 'logs', 'transcript_full.jsonl');
-    const looseChild = join(brainDir, 'cid-loose', '.system_generated', 'logs', 'transcript.jsonl');
-    const provenChild = join(brainDir, 'cid-proven', '.system_generated', 'logs', 'transcript.jsonl');
-
-    // Stale root >300s ago with different workspace must NOT attach via loose root_conversation_id alone
-    writeJsonl(rootPath, [
-      { step_index: 1, type: 'USER_INPUT', created_at: '2026-01-01T00:00:00.000Z', workspace_uris: ['file:///ws/root'], content: 'root' },
-      { step_index: 19, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:01:00.000Z' },
-    ]);
-    writeJsonl(looseChild, [
-      { step_index: 20, type: 'USER_INPUT', created_at: '2026-01-01T02:00:00.000Z', root_conversation_id: 'cid-root', workspace_uris: ['file:///ws/other'], content: 'child' },
-    ]);
-    assert.deepEqual(resolveForkAncestors(looseChild, null), []);
-
-    // Overlapping workspace proves root_conversation_id link cleanly
-    writeJsonl(provenChild, [
-      { step_index: 20, type: 'USER_INPUT', created_at: '2026-01-01T02:00:00.000Z', root_conversation_id: 'cid-root', workspace_uris: ['file:///ws/root'], content: 'child' },
-    ]);
-    const okRoot = resolveForkAncestors(provenChild, null);
-    assert.equal(okRoot.length, 1);
-    assert.equal(okRoot[0].cid, 'cid-root');
-
-    // Deadline truncation forces heuristic resolver to return [] instead of partial match
-    const heurParent = join(brainDir, 'cid-hparent', '.system_generated', 'logs', 'transcript_full.jsonl');
-    const heurChild = join(brainDir, 'cid-hchild', '.system_generated', 'logs', 'transcript.jsonl');
-    writeJsonl(heurParent, [{ step_index: 1, type: 'USER_INPUT', created_at: '2026-01-01T00:00:00.000Z', workspace_uris: ['file:///ws/h'], content: 'hp' }, { step_index: 9, type: 'PLANNER_RESPONSE', created_at: '2026-01-01T00:00:30.000Z' }]);
-    writeJsonl(heurChild, [{ step_index: 10, type: 'USER_INPUT', created_at: '2026-01-01T00:00:45.000Z', workspace_uris: ['file:///ws/h'], content: 'hc' }]);
-
-    const origNow = Date.now;
-    let calls = 0;
-    Date.now = () => {
-      calls += 1;
-      return calls === 1 ? 1_000_000 : 1_000_000 + 5_000;
-    };
-    try {
-      assert.deepEqual(resolveForkAncestors(heurChild, null), []);
-    } finally {
-      Date.now = origNow;
-    }
   });
 });

@@ -16,6 +16,7 @@ export const SKIPPED_NESTED_FILES = new Set(['.DS_Store']);
 export const FORBIDDEN_NESTED_DIRS = new Set([
   '.git',
   '.github',
+  '.agents',
   'node_modules',
   'test',
   'scripts',
