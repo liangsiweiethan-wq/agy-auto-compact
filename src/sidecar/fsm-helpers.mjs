@@ -196,6 +196,9 @@ export function updateBootAndBusyState(s, snap, config) {
     s.bootExempt = false;
     s.sawBusyTurn = true;
     if (s.bypassOnce) s.bypassOnce = false;
+    if (s.state === FSM_STATES.ARMED && !s.armedExplicit && !s.pendingConfirm && (!s.armedTrigger || s.armedTrigger === 'idle-auto')) {
+      clearArmFieldsOnly(s, FSM_STATES.IDLE);
+    }
   }
   if (s.hysteresisLatched && hasUsageDroppedBelowHysteresis(snap, config)) {
     s.hysteresisLatched = false;
@@ -311,7 +314,7 @@ export function createCompactJob(snap, { epoch, trigger, resendAfter, startedAt 
 
 export function canTriggerIdleAuto(s, snap, prevStatus, config, now) {
   const transitionedToIdle = prevStatus === 'busy' && snap.status === 'idle';
-  const armedPendingCap = s.state === FSM_STATES.ARMED && !s.pendingConfirm && !s.armedTrigger && snap.status === 'idle';
+  const armedPendingCap = s.state === FSM_STATES.ARMED && !s.pendingConfirm && (!s.armedTrigger || s.armedTrigger === 'idle-auto') && snap.status === 'idle';
   if (config.mode !== 'idle-auto' || (!transitionedToIdle && !armedPendingCap)) return false;
   if (s.bootExempt || s.paused || s.bypassOnce || s.circuitOpen || s.hysteresisLatched) return false;
   if (s.state !== FSM_STATES.IDLE && s.state !== FSM_STATES.ARMED) return false;

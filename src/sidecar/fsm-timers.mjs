@@ -46,6 +46,7 @@ export function resetGraceWaitToIdle(s, clock, notify) {
   clearTimerField(s, 'graceTimer', clock);
   s.graceStartedAt = 0;
   s.graceExpiresAt = 0;
+  if (s.armedTrigger === 'idle-auto') s.armedTrigger = '';
   if (s.state === 'GRACE_WAIT') s.state = 'IDLE';
   notify();
 }

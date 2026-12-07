@@ -324,4 +324,50 @@ describe('unit: compaction FSM safepoint invariants', () => {
     await clock.advanceAsync(1_000);
     assert.deepEqual(recDispatches, ['cid-rec']);
   });
+
+  it('wakes idle-auto session armed on concurrency-cap and clears ARMED idle-auto on busy', async (t) => {
+    const clock = createFakeClock(5_000_000);
+    const dispatches = [];
+    let releaseA;
+    const fsm = createCompactionFsm({
+      config: { mode: 'idle-auto', idleGraceMs: 1_000, idleSettleMs: 100, postIdleMetricWaitMs: 300, cooldownMs: 1_000, maxAutoCompactions: 0 },
+      clock,
+      onDispatchCompact: async cid => {
+        dispatches.push(cid);
+        if (cid === 'cid-a') return new Promise(r => { releaseA = r; });
+        return { ok: true, checkpointConfirmed: true };
+      },
+      onBeforeSettle: async cid => {
+        fsm.onTelemetrySnapshot(makeSnap(cid, { status: 'idle', usedPercent: 25, usedTokens: 100_000, latestCheckpoint: { stepIndex: 11 }, lastModifiedTimeMs: clock.now() }));
+      },
+    });
+    t.after(() => fsm.stop());
+
+    for (const cid of ['cid-a', 'cid-c', 'cid-b']) {
+      fsm.onTelemetrySnapshot(makeSnap(cid, { status: 'busy' }));
+    }
+    fsm.onTelemetrySnapshot(makeSnap('cid-a', { status: 'idle', lastModifiedTimeMs: clock.now() }));
+    await clock.advanceAsync(200);
+    fsm.onTelemetrySnapshot(makeSnap('cid-c', { status: 'idle', lastModifiedTimeMs: clock.now() }));
+    await clock.advanceAsync(200);
+    fsm.onTelemetrySnapshot(makeSnap('cid-b', { status: 'idle', lastModifiedTimeMs: clock.now() }));
+
+    await clock.advanceAsync(600);
+    assert.deepEqual(dispatches, ['cid-a']);
+
+    await clock.advanceAsync(200);
+    assert.equal(fsm.getSessionState('cid-c').fsmState, FSM_STATES.ARMED);
+    fsm.onTelemetrySnapshot(makeSnap('cid-c', { status: 'busy' }));
+    assert.equal(fsm.getSessionState('cid-c').fsmState, FSM_STATES.IDLE);
+
+    await clock.advanceAsync(200);
+    assert.equal(fsm.getSessionState('cid-b').fsmState, FSM_STATES.ARMED);
+
+    releaseA({ ok: true, checkpointConfirmed: true });
+    await clock.advanceAsync(100);
+    assert.equal(fsm.getSessionState('cid-b').fsmState, FSM_STATES.GRACE_WAIT);
+
+    await clock.advanceAsync(1_000);
+    assert.deepEqual(dispatches, ['cid-a', 'cid-b']);
+  });
 });
