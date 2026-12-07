@@ -142,6 +142,7 @@ Stored at `~/.gemini/antigravity/plugin_data/agy-auto-compact/config.json` (edit
 | `persistOutboxWal` | `boolean` | `true` | `true` \| `false` | Persist queued drafts as `0o600` WAL files (`false` keeps RAM-only) |
 | `focusPreset` | `string` | `"none"` | `"none"` \| `"coding"` \| `"research"` \| `"writing"` \| `"handoff"` \| `"custom"` | Compaction focus preset |
 | `focusPrompt` | `string` | `""` | up to 500 chars | Custom focus text when `focusPreset` is `"custom"` |
+| `rehydrateEnabled` | `boolean` | `true` | `true` \| `false` | Enable built-in `PreInvocation` post-compact rehydration and hook notices (set `false` when coexisting with `agy-context`) |
 | `notifications.enabled` | `boolean` | `true` | `true` \| `false` | Master toggle for hook desktop notifications |
 | `notifications.onRehydrate` | `boolean` | `true` | `true` \| `false` | Notify after post-compact rehydration |
 | `notifications.onMultiCompaction` | `boolean` | `true` | `true` \| `false` | Include new-session alert at `>= 2` compactions |

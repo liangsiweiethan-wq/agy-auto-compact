@@ -101,6 +101,7 @@ export function normalizeConfig(raw = {}) {
     ),
     focusPreset,
     focusPrompt,
+    rehydrateEnabled: pickBool(src.rehydrateEnabled, DEFAULT_CONFIG.rehydrateEnabled),
     notifications: normalizeNotifications(src.notifications),
     reanchorNote: sanitizeSafeText(src.reanchorNote, 2000, true),
     reanchorFile: sanitizeSafeText(src.reanchorFile, 512, false),

@@ -101,6 +101,7 @@ export function runHook(rawInput, env = process.env, deps = {}) {
 
   const notify = typeof deps.notify === "function" ? deps.notify : sendDesktopNotice;
   const cfg = readConfigReadOnly(paths.configPath);
+  if (cfg.rehydrateEnabled === false) return {};
   const notifCfg = cfg.notifications;
   const notificationsEnabled = notifCfg.enabled !== false;
   const allowRehydrateNotice = notificationsEnabled && notifCfg.onRehydrate !== false;

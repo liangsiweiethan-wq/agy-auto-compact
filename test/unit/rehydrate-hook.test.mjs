@@ -338,6 +338,35 @@ describe('unit: PreInvocation rehydration hook', () => {
     symlinkSync(join(tmp, 'outside-secret.jsonl'), symCandDir);
     assert.deepEqual(resolveForkAncestors(childPath, [{ cid: 'cid-parent', path: trueParentPath, min_step: 1, max_step: 49 }]), []);
   });
+
+  it('skips hook when rehydrateEnabled is false and deduplicates agy-context markers', (t) => {
+    const tmp = makeTempDir('ac-hook-opt1-');
+    t.after(() => rmSync(tmp, { recursive: true, force: true }));
+    const pluginData = join(tmp, 'plugin_data', 'agy-auto-compact');
+    mkdirSync(pluginData, { recursive: true });
+    writeFileSync(join(pluginData, 'config.json'), JSON.stringify({ rehydrateEnabled: false }), 'utf8');
+    const env = { ...process.env, PLUGIN_DATA: pluginData, AGY_AUTO_COMPACT_NO_NOTIFY: '1' };
+    const spy = createNotifySpy();
+    const tDisabled = join(tmp, 'brain', 'cid-disabled', '.system_generated', 'logs', 'transcript.jsonl');
+    writeJsonl(tDisabled, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nDisable hook check\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 10_000, cache_read_tokens: 400_000 },
+      { step_index: 2, type: 'CHECKPOINT', content: 'cp' },
+    ]);
+    assert.deepEqual(runHook(JSON.stringify({ conversationId: 'cid-disabled', transcriptPath: tDisabled }), env, spy.deps), {});
+    assert.equal(spy.notices.length, 0);
+    assert.equal(existsSync(join(pluginData, 'rehydrate-state', 'cid-disabled.json')), false);
+
+    writeFileSync(join(pluginData, 'config.json'), JSON.stringify({ rehydrateEnabled: true }), 'utf8');
+    const tMarked = join(tmp, 'brain', 'cid-agy-ctx', '.system_generated', 'logs', 'transcript.jsonl');
+    writeJsonl(tMarked, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nAlready anchored by agy-context\n</USER_REQUEST>' },
+      { step_index: 1, type: 'CHECKPOINT', content: 'cp' },
+      { step_index: 2, type: 'SYSTEM_MESSAGE', content: '[AGY-CONTEXT REHYDRATE v2 | checkpoint=2 | compactions=1]\nkept' },
+    ]);
+    assert.deepEqual(runHook(JSON.stringify({ conversationId: 'cid-agy-ctx', transcriptPath: tMarked }), env, spy.deps), {});
+    assert.equal(spy.notices.length, 0);
+  });
 });
 
 function statSyncSize(p) {

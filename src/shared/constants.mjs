@@ -98,6 +98,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   persistOutboxWal: true,
   focusPreset: 'none',
   focusPrompt: '',
+  rehydrateEnabled: true,
   notifications: Object.freeze({
     enabled: true,
     onRehydrate: true,

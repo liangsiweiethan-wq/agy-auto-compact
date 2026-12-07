@@ -141,6 +141,7 @@ node scripts/uninstall.mjs --purge-data
 | `persistOutboxWal` | `boolean` | `true` | `true` \| `false` | 是否将待续发草稿持久化为 `0o600` WAL（关闭则仅驻留 Sidecar 内存） |
 | `focusPreset` | `string` | `"none"` | `"none"` \| `"coding"` \| `"research"` \| `"writing"` \| `"handoff"` \| `"custom"` | 压缩聚焦模板 |
 | `focusPrompt` | `string` | `""` | 最长 500 字符 | `focusPreset: "custom"` 时的自定义聚焦提示 |
+| `rehydrateEnabled` | `boolean` | `true` | `true` \| `false` | 是否启用内置 `PreInvocation` 压缩后回水与 Hook 通知（与 `agy-context` 并存时可设为 `false` 避免重复注入） |
 | `notifications.enabled` | `boolean` | `true` | `true` \| `false` | Hook 桌面通知总开关 |
 | `notifications.onRehydrate` | `boolean` | `true` | `true` \| `false` | 压缩回水完成通知 |
 | `notifications.onMultiCompaction` | `boolean` | `true` | `true` \| `false` | 达到连续压缩阈值的新建会话提醒 |

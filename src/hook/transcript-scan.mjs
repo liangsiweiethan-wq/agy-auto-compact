@@ -24,6 +24,7 @@ export const LEGACY_CONTEXT_GUARD_ID = "agy-context-guard";
 export const MARKER_PREFIX = "[AGY-AUTO-COMPACT REHYDRATE v2";
 export const AUTO_COMPACT_MARKER_PREFIX = "[AGY-AUTO-COMPACT REHYDRATE";
 export const LEGACY_MARKER_PREFIX = "[AGY-CONTEXT-GUARD REHYDRATE";
+export const AGY_CONTEXT_MARKER_PREFIX = "[AGY-CONTEXT REHYDRATE";
 export const SHORT_USER_MAX_CHARS = 4;
 
 export function extractUserText(raw) {
@@ -53,7 +54,7 @@ export function isLowInfoShortTurn(txt) {
 
 export function hasRehydrateMarker(text) {
   const str = String(text || "");
-  return str.includes(AUTO_COMPACT_MARKER_PREFIX) || str.includes(LEGACY_MARKER_PREFIX);
+  return str.includes(AUTO_COMPACT_MARKER_PREFIX) || str.includes(LEGACY_MARKER_PREFIX) || str.includes(AGY_CONTEXT_MARKER_PREFIX);
 }
 
 export function resolvePluginDataDir(env = process.env) {
@@ -176,6 +177,7 @@ export function saveState(statePath, data) {
 
 export function readConfigReadOnly(configPath) {
   const defaults = {
+    rehydrateEnabled: true,
     notifications: {
       enabled: true,
       onRehydrate: true,
@@ -194,6 +196,7 @@ export function readConfigReadOnly(configPath) {
         ? parsed.notifications
         : {};
     return {
+      rehydrateEnabled: typeof parsed.rehydrateEnabled === "boolean" ? parsed.rehydrateEnabled : defaults.rehydrateEnabled,
       notifications: {
         enabled: typeof notif.enabled === "boolean" ? notif.enabled : defaults.notifications.enabled,
         onRehydrate: typeof notif.onRehydrate === "boolean" ? notif.onRehydrate : defaults.notifications.onRehydrate,

@@ -37,6 +37,7 @@ describe('unit: config, util, and lock', () => {
     assert.equal(def.transportMode, 'auto');
     assert.equal(def.tokenThreshold, 240_000);
     assert.equal(def.postIdleMetricWaitMs, 6_000);
+    assert.equal(def.rehydrateEnabled, true);
     assert.equal(def.reanchorNote, '');
 
     for (const mode of ['idle-auto', 'pre-send-auto', 'confirm', 'off']) {
@@ -57,6 +58,7 @@ describe('unit: config, util, and lock', () => {
       maxAutoCompactions: 99,
       outboxTtlMs: 5,
       focusPrompt: '  keep\nthis\tprompt  ',
+      rehydrateEnabled: false,
       reanchorNote: 'custom note\nline2',
     });
     assert.equal(clamped.percentThreshold, 95);
@@ -66,6 +68,7 @@ describe('unit: config, util, and lock', () => {
     assert.equal(clamped.outboxTtlMs, 30_000);
     assert.equal(clamped.focusPreset, 'custom');
     assert.equal(clamped.focusPrompt, 'keep this prompt');
+    assert.equal(clamped.rehydrateEnabled, false);
     assert.equal(clamped.reanchorNote, 'custom note\nline2');
   });
 
