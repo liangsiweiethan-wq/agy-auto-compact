@@ -39,7 +39,7 @@ function makeSnap(cid, overrides = {}) {
   };
 }
 
-describe('unit: Round 5 hardening (pre-CDP provenance, step offset, restore parity, strict ownership, P2s)', () => {
+describe('unit: sidecar pre-CDP provenance, step offset, restore parity, and strict ownership hardening', () => {
   it('persists CDP provenance before dispatch, refreshes stale WAL items under claim, and rejects malformed {} receipt responses', async (t) => {
     const dir = makeTempDir('ac-r5-cdp-');
     t.after(() => rmSync(dir, { recursive: true, force: true }));

@@ -46,7 +46,7 @@ export const REQUIRED_RUNTIME_ENTRIES = Object.freeze([
 export const OPTIONAL_RUNTIME_ENTRIES = Object.freeze([
   'LICENSE',
   'README.md',
-  'README_EN.md',
+  'README.en.md',
   'SECURITY.md',
   'CHANGELOG.md',
 ]);

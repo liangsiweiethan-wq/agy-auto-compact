@@ -29,7 +29,7 @@ function writeJsonl(filePath, rows) {
   writeFileSync(filePath, rows.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8');
 }
 
-describe('unit: Round 4 renderer bundle pruning, restoreDraft verification, navigation/ack guards, and fork truncation', () => {
+describe('unit: renderer bundle pruning, restoreDraft verification, navigation/ack guards, and fork truncation', () => {
   it('pickRendererConfig strips sensitive/sidecar keys and buildRendererBundle strips WAL lexicalJSON under 35840B', () => {
     const picked = pickRendererConfig({
       mode: 'confirm',

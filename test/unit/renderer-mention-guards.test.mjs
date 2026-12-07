@@ -96,7 +96,7 @@ function makeComposerEnv({
   return { rt, clock, doc, loc, editor, lexical, box, bridgeCalls, submissions, cleanup, setMedia: m => { mediaItems = [...m]; } };
 }
 
-describe('unit: Round 3 renderer mention hardening, WAL overwrite, failOpen, dedup, and bp leak fix', () => {
+describe('unit: renderer mention hardening, WAL overwrite, failOpen, dedup, and bp cleanup', () => {
   it('rejects bare data-lexical-decorator without compact attrs, hand-typed slash overwrite, and untrimmed expectedWalText drift', async (t) => {
     const doc = new FakeDocument();
     const card = doc.createElement('div');

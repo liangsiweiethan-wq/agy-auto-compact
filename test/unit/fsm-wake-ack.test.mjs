@@ -35,7 +35,7 @@ function makeSnap(cid, overrides = {}) {
   };
 }
 
-describe('unit: FSM Round 2 wake matrix, pause safety, SETTLING metric poll, and two-phase WAL ack', () => {
+describe('unit: FSM wake matrix, pause safety, SETTLING metric poll, and two-phase WAL ack', () => {
   it('wakes confirmCompact and compactNow after concurrency-cap while preserving autoResend: false', async (t) => {
     const clock = createFakeClock(1_000_000);
     const dispatches = [];

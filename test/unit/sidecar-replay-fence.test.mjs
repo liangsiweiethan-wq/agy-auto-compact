@@ -15,7 +15,7 @@ function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
-describe('unit: Round 8 hardening (WHEN_IDLE RPC replay fence, symmetric sM rich check, status tail allowlist)', () => {
+describe('unit: sidecar WHEN_IDLE RPC replay fence, symmetric rich check, and status tail allowlist', () => {
   it('blocks duplicate RPC or CDP replay when accepted WHEN_IDLE RPC has empty trajectory', async (t) => {
     const dir = makeTempDir('ac-r8-rpc-');
     t.after(() => rmSync(dir, { recursive: true, force: true }));

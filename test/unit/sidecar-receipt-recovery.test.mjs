@@ -46,7 +46,7 @@ function makeSnap(cid, overrides = {}) {
   };
 }
 
-describe('unit: Round 4 sidecar uncertain ACK, reload state reset, receipt safety, ownership, and doctor parity', () => {
+describe('unit: sidecar uncertain ACK, reload state reset, receipt safety, ownership, and doctor parity', () => {
   it('uncertain ACK preserves WAL as needs-manual without bypassOnce; certain false discards newly enqueued WAL', async (t) => {
     const clock = createFakeClock(1_000_000);
     const wal = createOutboxWal({ clock, persistOutboxWal: false });

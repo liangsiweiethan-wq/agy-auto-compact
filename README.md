@@ -1,6 +1,6 @@
 # AGY Auto Compact (`agy-auto-compact`)
 
-[English](./README_EN.md) | [架构设计](./docs/ARCHITECTURE.md) | [安全与隐私说明](./SECURITY.md) | [更新日志](./CHANGELOG.md)
+[English](./README.en.md) | [架构设计](./docs/ARCHITECTURE.md) | [安全与隐私说明](./SECURITY.md) | [更新日志](./CHANGELOG.md)
 
 面向 Antigravity 2.0（`>= 2.38.0`，可独立运行亦可与 `agy-powertools`、`agy-transcript-search` 协同工作）的零依赖、全栈式自动上下文压缩与防丢恢复伴生插件：
 

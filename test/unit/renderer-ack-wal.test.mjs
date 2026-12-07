@@ -121,7 +121,7 @@ function createHarness({
   return { rt, clock, doc, loc, card, editor, lexical, box, bridgeCalls, submissions, cleanup, setMedia: m => { mediaItems = [...m]; } };
 }
 
-describe('unit: renderer Round 2 ack window, strict matching, CDP WAL overwrite, and app.js error honesty', () => {
+describe('unit: renderer ack window, strict matching, CDP WAL overwrite, and app.js error honesty', () => {
   it('handles late acks inside 15s window, preserves stable clientMessageId on Confirm double-click, and handles failed-with-WAL acks', async (t) => {
     const env = createHarness({ mode: 'pre-send-auto', initialText: 'Late ack draft' });
     t.after(env.cleanup);

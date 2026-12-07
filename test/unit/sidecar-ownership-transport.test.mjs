@@ -41,7 +41,7 @@ function makeSnap(cid, overrides = {}) {
   };
 }
 
-describe('unit: Round 3 sidecar ownership, transport verification, WAL mutex, and doctor cdpReady', () => {
+describe('unit: sidecar ownership, transport verification, WAL mutex, and doctor cdpReady', () => {
   it('enforces structured pre-accept checks and canonical scope/media verification in transport-verify', () => {
     // Message-text spoofing of "HTTP 404" or "ECONNREFUSED" on 500/SyntaxError must NEVER classify as deterministic pre-accept
     assert.equal(isDeterministicPreAcceptError(new Error('HTTP 404 spoofed in text')), false);
@@ -282,7 +282,7 @@ describe('unit: Round 3 sidecar ownership, transport verification, WAL mutex, an
     assert.equal(discardFailRes.restoredInComposer, true);
   });
 
-  it('cdp-bridge invokes abortDeferred if onBridgeAck fails/returns false; protobuf & doctor validate Round 3 rules', async (t) => {
+  it('cdp-bridge invokes abortDeferred if onBridgeAck fails/returns false; protobuf & doctor validate transport and health rules', async (t) => {
     const clock = createFakeClock(3_000_000);
     let aborted = 0;
     let started = 0;

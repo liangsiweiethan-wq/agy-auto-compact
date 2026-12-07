@@ -123,7 +123,7 @@ function checkDocParity(repoRoot, errors) {
     ['sendReceiptTimeoutMs', String(DEFAULT_CONFIG.sendReceiptTimeoutMs)],
     ['outboxTtlMs', String(DEFAULT_CONFIG.outboxTtlMs)],
   ];
-  for (const docName of ['README.md', 'README_EN.md']) {
+  for (const docName of ['README.md', 'README.en.md']) {
     const docPath = join(repoRoot, docName);
     if (!existsSync(docPath)) {
       errors.push(`Missing documentation file: ${docName}`);
