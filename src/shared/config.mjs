@@ -115,9 +115,21 @@ export function resolveAppDataDir({ home = homedir(), env = process.env } = {}) 
   return appData;
 }
 
+export function isForeignPluginDataDir(rawPath, expectedPluginId = PLUGIN_ID) {
+  if (typeof rawPath !== 'string') return false;
+  const trimmed = rawPath.trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return false;
+  const segments = trimmed.split(/[\\/]+/).filter(seg => seg && seg !== '.');
+  if (segments.length < 2) return false;
+  const parent = segments[segments.length - 2].toLowerCase();
+  const leaf = segments[segments.length - 1].toLowerCase();
+  return parent === 'plugin_data' && leaf !== String(expectedPluginId).toLowerCase();
+}
+
 export function resolveDataDir({ home = homedir(), env = process.env } = {}) {
-  if (typeof env.PLUGIN_DATA === 'string' && env.PLUGIN_DATA.trim()) {
-    return env.PLUGIN_DATA.trim();
+  const explicit = typeof env?.PLUGIN_DATA === 'string' ? env.PLUGIN_DATA.trim() : '';
+  if (explicit && !isForeignPluginDataDir(explicit, PLUGIN_ID)) {
+    return explicit;
   }
   return join(resolveAppDataDir({ home, env }), 'plugin_data', PLUGIN_ID);
 }

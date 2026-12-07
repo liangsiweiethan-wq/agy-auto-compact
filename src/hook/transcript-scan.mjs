@@ -57,9 +57,20 @@ export function hasRehydrateMarker(text) {
   return str.includes(AUTO_COMPACT_MARKER_PREFIX) || str.includes(LEGACY_MARKER_PREFIX) || str.includes(AGY_CONTEXT_MARKER_PREFIX);
 }
 
+function isForeignPluginDataDir(rawPath, expectedPluginId = PLUGIN_ID) {
+  if (typeof rawPath !== "string") return false;
+  const trimmed = rawPath.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return false;
+  const segments = trimmed.split(/[\\/]+/).filter((seg) => seg && seg !== ".");
+  if (segments.length < 2) return false;
+  const parent = segments[segments.length - 2].toLowerCase();
+  const leaf = segments[segments.length - 1].toLowerCase();
+  return parent === "plugin_data" && leaf !== String(expectedPluginId).toLowerCase();
+}
+
 export function resolvePluginDataDir(env = process.env) {
   const explicit = typeof env?.PLUGIN_DATA === "string" ? env.PLUGIN_DATA.trim() : "";
-  if (explicit) return explicit;
+  if (explicit && !isForeignPluginDataDir(explicit, PLUGIN_ID)) return explicit;
   const home = typeof env?.HOME === "string" && env.HOME.trim() ? env.HOME.trim() : os.homedir();
   const appData =
     typeof env?.ANTIGRAVITY_APP_DATA_DIR === "string" && env.ANTIGRAVITY_APP_DATA_DIR.trim()

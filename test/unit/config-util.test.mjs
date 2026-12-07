@@ -10,11 +10,15 @@ import {
 import {
   evaluateCompactionResult,
   hasUsageDroppedBelowHysteresis,
+  isForeignPluginDataDir,
   loadConfigSafe,
   migrateLegacyConfigIfNeeded,
   normalizeConfig,
+  resolveDataDir,
   writeConfigAtomic,
 } from '../../src/shared/config.mjs';
+import { resolvePluginDataDir } from '../../src/hook/transcript-scan.mjs';
+import { runDoctor } from '../../scripts/doctor.mjs';
 import { acquireSingleInstanceLock } from '../../src/shared/lock.mjs';
 import {
   computeDirHash,
@@ -263,5 +267,59 @@ describe('unit: config, util, and lock', () => {
     );
     assert.equal(pending.status, 'dropped');
     assert.equal(pending.reason, 'post-compact-estimate');
+  });
+
+  it('resolveDataDir and resolvePluginDataDir ignore foreign PLUGIN_DATA directories', () => {
+    const fakeHome = join(tmpdir(), 'ac-foreign-plugin-data-home');
+    const expected = join(fakeHome, '.gemini', 'antigravity', 'plugin_data', PLUGIN_ID);
+    const foreignPaths = [
+      ['', 'Users', 'u', '.gemini', 'antigravity', 'plugin_data', 'agy-powertools'].join('/'),
+      ['', 'Users', 'u', '.gemini', 'antigravity', 'plugin_data', 'agy-fast', ''].join('/'),
+      ['C:', 'Users', 'u', '.gemini', 'antigravity', 'plugin_data', 'agy-context'].join('\\'),
+    ];
+
+    for (const pluginData of foreignPaths) {
+      assert.equal(isForeignPluginDataDir(pluginData, PLUGIN_ID), true);
+      const env = { HOME: fakeHome, PLUGIN_DATA: pluginData };
+      assert.equal(resolveDataDir({ home: fakeHome, env }), expected);
+      assert.equal(resolvePluginDataDir(env), expected);
+    }
+
+    const ownPluginData = ['', 'Users', 'u', '.gemini', 'antigravity', 'plugin_data', PLUGIN_ID].join('/');
+    assert.equal(isForeignPluginDataDir(ownPluginData, PLUGIN_ID), false);
+    assert.equal(resolveDataDir({ home: fakeHome, env: { HOME: fakeHome, PLUGIN_DATA: ownPluginData } }), ownPluginData);
+    assert.equal(resolvePluginDataDir({ HOME: fakeHome, PLUGIN_DATA: ownPluginData }), ownPluginData);
+
+    const customDir = '/tmp/custom-ac-data';
+    assert.equal(isForeignPluginDataDir(customDir, PLUGIN_ID), false);
+    assert.equal(resolveDataDir({ home: fakeHome, env: { HOME: fakeHome, PLUGIN_DATA: customDir } }), customDir);
+    assert.equal(resolvePluginDataDir({ HOME: fakeHome, PLUGIN_DATA: customDir }), customDir);
+  });
+
+  it('runDoctor reads own config.json even when PLUGIN_DATA points to a foreign plugin', async (t) => {
+    const tmp = makeTempDir('ac-doctor-foreign-');
+    t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+    const ownDataDir = join(tmp, '.gemini', 'antigravity', 'plugin_data', PLUGIN_ID);
+    mkdirSync(ownDataDir, { recursive: true });
+    writeFileSync(
+      join(ownDataDir, 'config.json'),
+      JSON.stringify({ mode: 'confirm', transportMode: 'cdp' }),
+      'utf8',
+    );
+
+    const report = await runDoctor({
+      home: tmp,
+      env: {
+        HOME: tmp,
+        PLUGIN_DATA: join(tmp, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools'),
+        ANTIGRAVITY_CDP_PORT_FILE: join(tmp, 'missing-cdp'),
+        ANTIGRAVITY_LS_ADDRESS: '',
+      },
+      isPidAlive: () => false,
+    });
+
+    assert.equal(report.config.exists, true);
+    assert.equal(report.config.mode, 'confirm');
   });
 });
