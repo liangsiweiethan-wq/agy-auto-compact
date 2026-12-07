@@ -1,0 +1,11 @@
+{
+  "agy-auto-compact": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./src/hook/pre-invocation.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

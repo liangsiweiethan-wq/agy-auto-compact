@@ -2,9 +2,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { isLoopbackUrl, LOOPBACK_HOSTS } from '../shared/util.mjs';
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const MAX_CDP_JSON_BYTES = 4 * 1024 * 1024;
+const loopbackAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
 
 export function hasLoopbackProxyHazard(env = process.env) {
   if (String(env?.NODE_USE_ENV_PROXY || '') !== '1') return false;
@@ -21,20 +22,34 @@ export function hasLoopbackProxyHazard(env = process.env) {
 export function loopbackHttpGetJson(port, pathname, timeoutMs = 2500) {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let deadlineTimer = null;
+    let req = null;
     const finish = (err, val) => {
       if (settled) return;
       settled = true;
+      if (deadlineTimer !== null) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
       if (err) reject(err);
       else resolve(val);
     };
 
-    const req = http.request(
+    deadlineTimer = setTimeout(() => {
+      const err = new Error(`CDP HTTP timeout (${pathname})`);
+      if (req) {
+        try { req.destroy(err); } catch {}
+      }
+      finish(err);
+    }, Math.max(1, Number(timeoutMs) || 2500));
+
+    req = http.request(
       {
         host: '127.0.0.1',
         port,
         path: pathname,
         method: 'GET',
-        agent: false,
+        agent: loopbackAgent,
         headers: { Accept: 'application/json' },
       },
       res => {
@@ -61,8 +76,7 @@ export function loopbackHttpGetJson(port, pathname, timeoutMs = 2500) {
         });
         res.on('end', () => {
           try {
-            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            finish(null, parsed);
+            finish(null, JSON.parse(Buffer.concat(chunks).toString('utf8')));
           } catch (err) {
             finish(err);
           }
@@ -71,9 +85,6 @@ export function loopbackHttpGetJson(port, pathname, timeoutMs = 2500) {
       },
     );
 
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`CDP HTTP timeout (${pathname})`));
-    });
     req.on('error', err => finish(err));
     req.end();
   });
@@ -112,9 +123,9 @@ export function validateCdpWsUrl(wsUrl, expectedPort, { allowBrowserEndpoint = f
   } catch {
     return false;
   }
-  if (parsed.protocol !== 'ws:') return false;
-  if (parsed.username || parsed.password) return false;
-  if (parsed.search || parsed.hash) return false;
+  if (parsed.protocol !== 'ws:' || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return false;
+  }
   if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
   const portNum = parsed.port ? Number(parsed.port) : 80;
   if (!Number.isInteger(expectedPort) || portNum !== expectedPort) return false;
@@ -124,17 +135,20 @@ export function validateCdpWsUrl(wsUrl, expectedPort, { allowBrowserEndpoint = f
   return parsed.pathname.startsWith('/devtools/page/');
 }
 
-export function isHubTarget(target) {
+export function isHubTarget(target, { lsHttpsPort = null } = {}) {
   if (!target || target.type !== 'page' || typeof target.webSocketDebuggerUrl !== 'string') return false;
+  const rawUrl = String(target.url || '');
+  if (!isLoopbackUrl(rawUrl, { protocols: ['http:', 'https:'] })) return false;
   let parsed;
   try {
-    parsed = new URL(String(target.url || ''));
+    parsed = new URL(rawUrl);
   } catch {
     return false;
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-  if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
-  // Require an Antigravity Hub conversation/workspace route or title hint; attachTarget additionally runs live Hub DOM verification.
+  if (Number.isInteger(lsHttpsPort) && lsHttpsPort > 0) {
+    const targetPort = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80);
+    if (targetPort !== lsHttpsPort) return false;
+  }
   const p = parsed.pathname;
   return p === '/' || p.startsWith('/c/') || p === '/workspace' || p.startsWith('/workspace/') || p === '/workbench' || p.startsWith('/workbench/');
 }
@@ -158,8 +172,9 @@ export async function verifyAntigravityBrowser(port, { fetchImpl = null, timeout
     if (!info || typeof info !== 'object') return { ok: false, reason: 'invalid-version-json' };
     const browser = String(info.Browser || '');
     const ua = String(info['User-Agent'] || '');
-    const looksElectronOrChrome = /chrome|electron|antigravity/i.test(browser) || /antigravity|electron/i.test(ua);
-    if (!looksElectronOrChrome) return { ok: false, reason: 'unexpected-browser' };
+    if (!(/chrome|electron|antigravity/i.test(browser) || /antigravity|electron/i.test(ua))) {
+      return { ok: false, reason: 'unexpected-browser' };
+    }
     if (info.webSocketDebuggerUrl && !validateCdpWsUrl(info.webSocketDebuggerUrl, port, { allowBrowserEndpoint: true })) {
       return { ok: false, reason: 'invalid-browser-ws-url' };
     }
@@ -169,7 +184,7 @@ export async function verifyAntigravityBrowser(port, { fetchImpl = null, timeout
   }
 }
 
-export async function listHubTargets(port, { fetchImpl = null, timeoutMs = 2500 } = {}) {
+export async function listHubTargets(port, { fetchImpl = null, timeoutMs = 2500, lsHttpsPort = null } = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return { ok: false, targets: [], error: 'invalid-port' };
   }
@@ -186,7 +201,7 @@ export async function listHubTargets(port, { fetchImpl = null, timeoutMs = 2500 
       list = await loopbackHttpGetJson(port, '/json', timeoutMs);
     }
     if (!Array.isArray(list)) return { ok: false, targets: [], error: 'invalid-targets-json' };
-    const targets = list.filter(t => isHubTarget(t) && validateCdpWsUrl(t.webSocketDebuggerUrl, port));
+    const targets = list.filter(t => isHubTarget(t, { lsHttpsPort }) && validateCdpWsUrl(t.webSocketDebuggerUrl, port));
     return { ok: true, targets, error: '' };
   } catch (err) {
     return { ok: false, targets: [], error: String(err?.message || err) };
@@ -243,11 +258,8 @@ export async function connectCdp(wsUrl, { expectedPort, onClose, onEvent, connec
       if (!entry) return;
       pending.delete(msg.id);
       clearTimeout(entry.timer);
-      if (msg.error) {
-        entry.reject(new Error(msg.error.message || 'CDP command failed'));
-      } else {
-        entry.resolve(msg.result);
-      }
+      if (msg.error) entry.reject(new Error(msg.error.message || 'CDP command failed'));
+      else entry.resolve(msg.result);
       return;
     }
     if (typeof msg.method === 'string' && typeof onEvent === 'function') {

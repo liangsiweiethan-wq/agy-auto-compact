@@ -1,196 +1,153 @@
-# Auto Compact for Antigravity (`agy-powertools-mods-auto-compact`)
+# AGY Auto Compact (`agy-auto-compact`)
 
-[简体中文](./README.md) | [Security & Privacy](./SECURITY.md) | [Changelog](./CHANGELOG.md)
+[简体中文](./README.md) | [Architecture](./docs/ARCHITECTURE.md) | [Security & Privacy](./SECURITY.md) | [Changelog](./CHANGELOG.md)
 
-A lightweight community companion mod for Antigravity 2.0 (designed to coexist side-by-side with [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)). When conversation context usage crosses your configured **`%` OR `token` threshold**, it intercepts the outgoing message and either runs native `/compact` with verified drop and automatic resend (**Mode A**) or presents a non-disruptive confirmation banner (**Mode B**).
-
----
-
-## Features
-
-### 1. Mode A (`auto`) — Full-Auto Two-Phase `/compact` + Verified Drop + Auto-Resend
-
-When you submit a regular message in the main composer (respecting Antigravity's `Enter` vs `Cmd/Ctrl+Enter` `sendWithModEnter` keybinding, or the Send button — automatically skipping empty drafts, `/` slash commands, open autocomplete menus, and IME composition) and context usage hits `percentThreshold` **OR** `tokenThreshold`:
-
-1. **Draft & Attachment Snapshot**: Captures the full Lexical `EditorState`, plain text, and media attachments (`getMediaAttachments()`, aborting fail-closed if unreadable). If attachments are present, it clears them via `setMediaAttachments([])` and verifies they are empty before running `/compact` — aborting safely with your draft intact if attachments cannot be cleanly detached.
-2. **Genuine Native `/compact` Insertion**: Constructs Antigravity v2.38.0's native Lexical `contextScopeItemMention` node first (rejecting `'@contextScopeItemMention'` fallback text and verifying `SLASH_COMMAND_TYPE_SYSTEM` payload), falling back to `beautifulMention` (`trigger: '/'`, `value: 'compact'`) or the composer-scoped native slash listbox selection, appends the active focus instruction (`focusPreset` template or custom `focusPrompt`), and synchronously re-verifies the chip, focus suffix, conversation ID, and empty attachments after the 80ms settle right before `submit()`. **It NEVER sends literal plain text `"/compact"`**.
-3. **Verified Compaction Drop**: Waits for compaction start confirmation (busy transition or sustained composer clear), tracks the original conversation `cascadeId` through Phase 2 idle settle (`idleSettleMs`, guarded by a 4.5s floor when host busy status is never observed unless usage has already dropped significantly, up to `compactionTimeoutMs`), and evaluates Phase 3 post-compact metrics (`postIdleMetricWaitMs`). Auto-resend proceeds immediately when usage drops cleanly below thresholds or when `compactedPending` (`post-compact-estimate`) sits below both thresholds with significant gain (or `observedBusy && hasAnyDrop`); missing triggered metrics, unmet pending estimates, zero-drop, `low-gain`, or `still-high` outcomes never auto-send — the draft stays protected in `pendingRestoresByCascade` and `low-gain` / `still-high` trip the per-conversation circuit breaker.
-4. **Dirty-Safe Restore & Send-Receipt Confirmation**:
-   - **Lexical `dirtyLeaves` Sync**: Plain-text drafts restore directly via `setComposerLines` (inside `le.update(..., { discrete: true })`) so Lexical marks dirty leaves cleanly for Antigravity's 150ms debounced `input-draft-sync` and send-button enablement; drafts containing `@` / rich nodes restore via `setEditorState` followed by a selection `le.update` flush.
-   - With `autoResend: false` (Mode A): restores your draft and attachments cleanly to the composer without auto-submitting (and without tripping the circuit breaker).
-   - With `autoResend: true`: restores draft state and verifies text/rich-node/attachment identity (`attachmentsMatch`), waits **180ms** past host `input-draft-sync` debounce while re-verifying cancellation, navigation generation, live resend permission, newly typed content/attachments, and busy state, submits once, and confirms host send receipt (`sendReceiptTimeoutMs`) before clearing recovery state.
-5. **Zero-Loss Recovery Queue, Auto-Backfill & Per-Conversation Isolation**: Cancelling, timing out, navigating away, composer occupation, or missing send receipts never discard drafts — snapshots remain queued per `cascadeId` in `pendingRestoresByCascade`. Returning to an empty composer in that conversation automatically backfills the queued draft and attachments while keeping the persistent recovery banner mounted until explicitly restored or discarded, and `safeRestoreSnapshot` refuses to overwrite newer text or foreign attachments.
-6. **Loop & Fatigue Protection**: Built-in per-conversation cooldown (`cooldownMs`), circuit breaker, hysteresis auto-unlock (`hysteresisPercent` below threshold clears pause/breaker), and a multi-compaction heads-up (after ≥ 2 compactions in the same conversation).
-
-### 2. Mode B (`confirm`) — Non-Disruptive Confirm-Before-Send Banner
-
-Leaves your draft and attachments completely untouched in the composer and mounts a confirmation banner (`[data-testid="ptmod-auto-compact-confirm"]`) directly above it with an inline editable **Focus Prompt** field (pre-filled from your active `focusPreset` / `focusPrompt` for per-send additions without mutating global config), 4 actions, and `Esc`:
-
-- **`压缩后发送` (Compact & Send)**: Captures the latest live draft, attachments, and temporary focus input, then executes the two-phase `/compact` + resend flow (proceeds even when Mode A `autoResend` is `false`).
-- **`本次直接发送` (Send Now)**: Dispatches this message once for the current conversation without compacting (never bypasses other conversations).
-- **`本会话暂停` (Pause Conversation)**: Pauses auto-interception for the current conversation until resumed via the status badge or until usage drops below hysteresis.
-- **`取消` / `Esc` (Cancel)**: Dismisses the banner without sending; draft and attachments remain untouched.
-
-### 3. In-UI Settings Popover (`⚙`) & Always-Reachable Status Badge
-
-A lightweight status badge (`ptmod-auto-compact-badge`) stays accessible above the composer (including below threshold and in `mode: "off"` so `⚙ 设置` is always reachable), expanding when armed, paused, or circuit-open with `暂停`/`恢复` (Pause/Resume) and `解除熔断` (Reset Breaker):
-
-- Switch trigger mode: `auto` (Mode A), `confirm` (Mode B), or `off`
-- Adjust `%` threshold (`10`–`95`) **OR** `token` threshold (`10k`–`2000k`)
-- Toggle `autoResend` (Mode A) and opt-in `persistDraftBackup` (10-min TTL `localStorage` backup, **default `false`** for privacy)
-- Choose **`focusPreset`** (`none` / `coding` / `research` / `writing` / `custom`, persisted **immediately** to `config.json`; selecting `custom` expands the 500-character custom `focusPrompt` input, also persisted immediately on edit)
-- Inspect live usage readings, data source, and last compaction stats (`before → after`)
-- Trigger a manual `/compact` (`立即 /compact`) while keeping any existing composer draft intact (restored without auto-sending)
-- Persist changes atomically to `config.json` via verified top-frame CDP `Runtime.addBinding` (`__ptModAutoCompactBridge`), waiting for confirmed persistence acknowledgment before reporting saved, without disposing active jobs or accumulating document-script registrations.
+A zero-dependency, full-stack Antigravity v2 (`>= 2.38.0`) companion plugin that runs standalone (or alongside `agy-powertools` and `agy-transcript-search`), uniting **SSOT telemetry**, **idle-safepoint & pre-send auto `/compact`**, a **transactional WAL outbox for zero-loss cross-tab resend**, an **official Aux Pane dashboard**, and **lean `PreInvocation` post-compaction rehydration**.
 
 ---
 
-## Prerequisites & Transparent Runtime Disclosure
+## Core Capabilities
 
-> In compliance with Agy Powertools `COMPANION_PLUGINS.md` Section 4.4, this section explicitly documents all prerequisites, runtime behavior, and local files/storage touched by this plugin.
+### 1. Four Operating Modes (`mode`)
+
+| Mode | Behavior | Best For |
+|---|---|---|
+| **`idle-auto`** (default) | Triggers when an active conversation cleanly transitions `RUNNING -> IDLE` above `percentThreshold` or `tokenThreshold`, showing a visible `15s` (`idleGraceMs`) countdown before running `/compact` at a quiet safepoint. Typing automatically snoozes the timer, and reaching `maxAutoCompactions` (`2`) auto-demotes to a one-click Handoff prompt | Default daily workflow: compacts before hitting silent limits without interrupting your typing |
+| **`pre-send-auto`** | Intercepts outgoing non-slash composer submissions when above threshold: writes the full draft, `@file`/`@folder` items, and attachments into the durable WAL outbox, runs native `/compact`, verifies usage drop, and auto-resends cleanly to the original conversation | Compacting right on submit with automatic resend |
+| **`confirm`** | Keeps composer drafts and attachments untouched and displays an inline confirmation banner with an editable focus field plus `Compact & Send`, `Send Now`, `Pause Session`, and `Cancel` / `Esc` | Explicit per-send approval |
+| **`off`** | Keeps only the lightweight settings entry accessible with zero background timers | Temporarily disabling automation |
+
+### 2. The 5 Idle-Safepoint Safety Invariants
+
+1. **`BOOT_EXEMPT`**: Conversations already `IDLE` at sidecar startup remain exempt until they complete a real active turn.
+2. **Transition-Only Trigger**: Fires strictly on clean `RUNNING/BUSY -> IDLE` transitions — skipping `CANCELING`, subtrajectories, waiting orchestrator states, and stale conversations older than `idleRecentWindowMs` (`1800000` ms).
+3. **Global Concurrency Cap (`= 1`) + Visible Countdown**: Only one background compaction runs globally at a time; user typing calls `snoozeByTyping` and `Cancel`/`Pause` aborts immediately.
+4. **Auto-Demotion at `maxAutoCompactions: 2`**: On reaching `2` compactions in a conversation, `idle-auto` switches to a Handoff recommendation instead of running a silent 3rd+ compaction loop.
+5. **Monotonic `dispatchEpoch` Fencing & Dual-Axis Evaluation**: Prevents stale async completions from committing across state changes; `evaluateCompactionResult()` checks both threshold drop and minimum gain (`minGainPercent: 8` / `minGainTokens: 20000`) or `native-checkpoint-confirmed`, with hysteresis unlock (`hysteresisDropPct: 8`).
+
+### 3. Adaptive Dual-Transport & Transactional Outbox WAL
+
+- **Single-Source-of-Truth Telemetry**: Queries Antigravity Language Server Connect-RPC (`GetAllCascadeTrajectories`, incremental `GetCascadeTrajectoryGeneratorMetadata` with `includeMessages: false`, `GetCascadeTrajectorySteps`) with per-key single-flight deduplication and falls back cleanly to read-only `node:sqlite` + protobuf decoding on `conversations/<id>.db`.
+- **`transportMode: "auto"` (default)**:
+  - Primary dispatch uses `lsClient.sendUserCascadeMessage` with native `[/compact](slashCommand;compact)`, preserved `userConfig` (retaining per-session model & context overrides), and `MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE` so background resends hit the exact `originCascadeId` even after switching tabs.
+  - Verifies delivery in 3 states (`sent | failed | unknown`) via trajectory `clientMessageId` — never guesses `sent` on timeout.
+  - Cleanly falls back to CDP `ClipboardEvent('paste')` with strict `[data-lexical-decorator="true"]` verification and immediate rollback on leak (never sends literal plain text `"/compact"`).
+- **Atomic `0o600` WAL Outbox, `ack-before-clear` & Explicit Bounds**:
+  - Intercepted drafts (multiline `\n\n`, `autolink`, decimal/alpha/roman `list`s, `ghost-text`-stripped nodes, `@file`/`@folder` `ContextScopeItem`s, and attachments) are cleared from the composer **only after** the sidecar confirms durable WAL receipt (`ack-before-clear`).
+  - **Oversized Pre-Send Pass-Through (`> 16 KiB`)**: Drafts that still exceed `16,384` bytes after stripping redundant `lexicalJSON` (or when media cannot be read reliably) are **not** intercepted or truncated — `shouldInterceptSubmit` yields `false` so native submission runs undisturbed without data loss.
+  - Crash recovery transitions `sending -> unknown` for trajectory reconciliation, preserves corrupt WALs as `.corrupt.<ts>`, and marks unsent items past `outboxTtlMs` (`600000` ms) as `status: "expired"` on disk rather than silently shredding them; `shredAndUnlink()` runs strictly on confirmed `sent` delivery or explicit user `discard` (or `persistOutboxWal: false` RAM-only mode).
+  - Ambiguous network errors/timeouts on `SendUserCascadeMessage` never blind-replay via CDP; periodic `tick()` reconciliation settles `'unknown'` entries once `clientMessageId` appears in trajectory steps.
+
+### 4. Official Aux Pane Dashboard & `MutationObserver` Pill
+
+- Registers `has_web_ui: true` (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) on a loopback `127.0.0.1` HTTP server authenticated with `crypto.timingSafeEqual` against `ANTIGRAVITY_SIDECAR_UI_TOKEN` (`SafeContentFrame blob:` compatible, built strictly with `document.createElement` / `textContent` / `replaceChildren`).
+- Displays live sessions (`24.3% · 124k/512k`), countdowns, Outbox queue controls (`Retry` / `Copy` / `Discard`), unified auto-save settings with collapsible **Advanced** options, 1-click Handoff Brief generator, recent outcomes log, and live `doctor` telemetry.
+- In-composer UI mounts via `MutationObserver` (zero 500ms idle polling) and pushes lightweight `applyState` JSON diffs instead of re-injecting bundles.
+
+### 5. Integrated `PreInvocation` Rehydration Hook
+
+- Registered at root `hooks.json` (`node ./src/hook/pre-invocation.mjs`, 5s timeout, fail-open `{}` exit `0`).
+- Emits strictly plain `{ injectSteps: [{ systemMessage: { systemMessage } }] }` with **no `metadata` field** (immune to Antigravity `2.38.0` `proto_utils.go:34` map-scrub panics).
+- Owns `PLUGIN_DATA/rehydrate-state/<cid>.json` exclusively, reads `config.json` strictly read-only, falls back once read-only to `../agy-context-guard/state/<cid>.json`, and deduplicates both `[AGY-CONTEXT-GUARD REHYDRATE` and `[AGY-AUTO-COMPACT REHYDRATE` markers.
+- Respects `<= 12,000` UTF-8 bytes, fork lineage (up to 4 hops), recently modified paths, touched `AGENTS.md`/`GEMINI.md` paths, `agy-transcript-search_fts` lookup hints, and optional local `reanchorNote` / `reanchorFile` overrides.
+
+---
+
+## Installation & Migration
 
 ### Prerequisites
 
-1. **Node.js ≥ 22.4.0** (uses global `WebSocket` and direct `node:http` loopback transport; zero external npm runtime dependencies).
-2. **Antigravity launched with `--remote-debugging-port`**: e.g., via the `agy-powertools` launcher or by passing `--remote-debugging-port` manually so that `DevToolsActivePort` is present.
-3. **Context Metrics & State Sources**:
-   - Reads primarily from `agy-powertools`'s context ring (`[data-testid="agy-context-ring-trigger"]`, traversing both `f` and `f.alternate` React fiber branches, validating `data.conversationId || data.cascadeId` to filter stale cross-conversation frames, ranking candidates by `exactCidMatch -> stateRev -> smallest ring-% diff -> depth`, and blocking text/ARIA fallbacks when only foreign frames exist) and `globalThis.__agyNativeAdapter` (for conversation ID and background running state), providing both exact `%` and token counts.
-   - When `!compactedPending`, aligns live usage with `estimatedUsedTokens`, non-`compacted` native `[data-testid="context-usage-indicator"]` `aria-label` percentages, and Plan-Execute (`hasOrchestrator` while `isCurrent` has `role: 'execution'`) active planner metrics selected via `[data-testid="model-selector-trigger"]` label matching, maximum `compactions`, and `maxTokens` tie-breaking — strictly disabled while `compactedPending` is active.
-   - Falls back gracefully to Antigravity's native `[data-testid="context-usage-indicator"]` (`aria-label` percentage) and native composer DOM inspection when the Powertools ring is unavailable.
+- **Node.js `>= 22.17.0`** (zero external npm dependencies; uses built-in `node:sqlite`, `fetch`, `WebSocket`, `node:http`).
+- Antigravity Desktop (`>= 2.38.0`; launch with `--remote-debugging-port` for CDP pill/fallback features).
 
-### Runtime Behavior Disclosure
+### Option 1: Install from Source Clone (Recommended for Developers)
 
-- **Registered Sidecar**: Registers a local Node.js sidecar via `sidecars/auto-compact/sidecar.json` (`main.mjs`, `restart_policy: "always"`, `NODE_USE_ENV_PROXY: "0"`, `has_web_ui: false`, `allows_user_interactions: false`). Automatically disposes and exits if the plugin manifest is uninstalled or lock ownership is lost.
-- **CDP Script Injection & DOM Automation**: Connects exclusively over local loopback CDP (`127.0.0.1` via direct `node:http` for JSON discovery), validates browser identity, target URLs, and live Hub DOM readiness (with a 30s per-target negative probe cache invalidated on URL changes), locks onto the verified top-frame default execution context (`Page.getFrameTree` + `Runtime.enable` `executionContextId`), verifies live instances via content-based SHA-256 `computeEngineHash` (version + rendered script body), serializes per-target script/config reconciliation (`syncChain`), and only injects its renderer or accepts `__ptModAutoCompactBridge` saves from that verified Hub context (ignoring unrelated `localhost` pages and iframes). When triggered, the renderer programmatically inserts a native Lexical `/compact` node, submits it, and restores/resends the user's draft in the composer DOM.
+```bash
+git clone https://github.com/liangsiweiethan-wq/agy-auto-compact.git
+cd agy-auto-compact
+node scripts/install.mjs   # or npm run install-plugin
+```
 
-### All Local Paths Read & Written (Cross-Platform)
+`install.mjs` verifies Node `>= 22.17.0` and `node:sqlite`, validates `plugin.json`, `hooks.json`, and `sidecar.json`, and performs an atomic staging + backup swap into `~/.gemini/config/plugins/agy-auto-compact/` (pruning any legacy files and excluding `.git/`, `test/`, `scripts/`, and symlinks).
 
-| Purpose | Access | Path / Storage Key |
-|---|---|---|
-| CDP active port file (macOS) | Read-only | `~/Library/Application Support/Antigravity/DevToolsActivePort` |
-| CDP active port file (Windows) | Read-only | `%APPDATA%\Antigravity\DevToolsActivePort` (fallback: `~\AppData\Roaming\Antigravity\DevToolsActivePort`) |
-| CDP active port file (Linux) | Read-only | `$XDG_CONFIG_HOME/Antigravity/DevToolsActivePort` (fallback: `~/.config/Antigravity/DevToolsActivePort`) |
-| Plugin install directory (side-by-side with `agy-powertools`) | Install / Uninstall | `~/.gemini/config/plugins/agy-powertools-mods-auto-compact/` |
-| Plugin configuration (atomic write) | Read / Write | `~/.gemini/antigravity/plugin_data/agy-powertools-mods-auto-compact/config.json` |
-| Single-instance heartbeat lockfile | Read / Write | `~/.gemini/antigravity/plugin_data/agy-powertools-mods-auto-compact/runtime.lock.json` |
-| Sidecar log (256 KiB rotation; zero prompt content) | Append | `~/.gemini/antigravity/plugin_data/agy-powertools-mods-auto-compact/auto-compact.log` (and `.1`) |
-| Optional crash draft backup (**OFF by default**, 10-min TTL) | Only when enabled | Browser `localStorage` key prefix `ptmod:auto-compact:draft:<cascadeId>` |
+### Option 2: Install from Release Tarball / Zip
 
-**Environment Variable Overrides**:
-- `ANTIGRAVITY_CDP_PORT_FILE` (or `AGY_BROWSER_ACTIVE_PORT_FILE`): explicit path to `DevToolsActivePort`.
-- `ANTIGRAVITY_USER_DATA_DIR`: overrides the Antigravity user data directory containing `DevToolsActivePort`.
-- `ANTIGRAVITY_APP_DATA_DIR`: overrides the base Antigravity app data directory (default: `~/.gemini/antigravity`).
+Release archives contain the clean runtime payload only (excluding `scripts/` and `test/`):
 
-### Safety Commitments
+```bash
+sha256sum -c SHA256SUMS.txt
+mkdir -p ~/.gemini/config/plugins
+tar -xzf agy-auto-compact-v2.0.0.tar.gz -C ~/.gemini/config/plugins/
+agy plugin enable agy-auto-compact
+```
 
-- **ZERO outbound network requests** — strictly `127.0.0.1` loopback (`NODE_USE_ENV_PROXY=0`, `redirect: 'error'`, loopback-only host checks).
-- **ZERO binary or host edits** — never modifies `app.asar`, Antigravity binaries/install directory, or any files/settings inside `agy-powertools/`.
-- **ZERO credential access** — never reads, intercepts, or writes OAuth tokens, Refresh Tokens, API keys, or OS Keychain / Credential Manager / Secret Service entries.
-- **ZERO unsafe DOM/code sinks** — zero `innerHTML`, `outerHTML`, `insertAdjacentHTML`, or `eval(` calls; all UI elements are created via `document.createElement` + `textContent`, scoped under `data-agy-ext-root="agy-powertools-mods-auto-compact"`, and styled using native/Powertools semantic CSS variables.
+Restart Antigravity after installing or extracting.
+
+**Upgrading from v1 (`agy-powertools-mods-auto-compact` & `agy-context-guard`)**:
+- First launch automatically imports `../agy-powertools-mods-auto-compact/config.json` (upgrading `postIdleMetricWaitMs <= 3000` to `6000`, translating legacy `mode: "auto"` to `"pre-send-auto"`, and setting `schemaVersion: 2`).
+- The hook reads `../agy-context-guard/state/<cid>.json` once read-only so active sessions never double-rehydrate; disable the legacy hook plugin cleanly with:
+  ```bash
+  agy plugin disable agy-context-guard && chmod 600 ~/.gemini/config/config.json
+  ```
 
 ---
 
-## Installation, Diagnostics & Clean Uninstall
-
-### Install
+## Verification, Diagnostics & Uninstall
 
 ```bash
-git clone https://github.com/liangsiweiethan-wq/agy-powertools-mods-auto-compact.git
-cd agy-powertools-mods-auto-compact
-node scripts/install.mjs
+npm run check           # Syntax check, <=400 LOC gate, unsafe-sink lint, README/DEFAULT_CONFIG sync, bundle hash smoke check
+npm test                # Run fast fake-clock unit, host 2.38.0 contract, and fault-injection suites (< 2.5s)
+npm run privacy-check   # Scan for personal paths, real UUIDs, secrets, unsafe sinks, personal prompts, and manifests
+npm run doctor          # Strictly read-only live diagnostic (reports toolOk/ready/ok; pass --strict for non-zero exit when not ready, --json for JSON)
+npm run probe           # Read-only redacted CDP target probe (--verbose for unredacted local paths/URLs)
 ```
 
-The installer verifies Node.js ≥ 22.4.0 (`fetch` and `WebSocket`), copies only runtime files to `~/.gemini/config/plugins/agy-powertools-mods-auto-compact/` (excluding `.git/`, `test/`, `.github/`, `scripts/`, and symlinks), and validates `plugin.json`. **Restart Antigravity** to start the sidecar.
-
-> For CI or isolated testing, pass `--target-dir <dir>` (or use `npm run install-plugin`).
-
-### Read-Only Diagnostic (`--probe`)
+Uninstall:
 
 ```bash
-npm run probe
-# Equivalent to: node sidecars/auto-compact/main.mjs --probe
-```
-
-- **Strictly read-only**: writes zero files (never creates `config.json`, lockfiles, or logs).
-- **Allowlist-redacted by default**: strips `/c/[redacted]` IDs, `cascadeId`, `focusPrompt` user text, `convState` details, and absolute `DevToolsActivePort` paths, and separates `installed` vs `compatible` status so output is safe to share in issue reports.
-- Pass `--verbose` for full local target URLs/titles/paths:
-  ```bash
-  node sidecars/auto-compact/main.mjs --probe --verbose
-  ```
-
-### Verification Commands
-
-```bash
-npm run check          # Syntax check all modules (node --check)
-npm test               # Run node:test unit & renderer node:vm harness tests
-npm run privacy-check  # Scan runtime/repo files (including lib/ & sidecars/) for leaked paths, secrets, unsafe DOM sinks, and manifest compliance
-```
-
-### Clean Uninstall
-
-```bash
-# Remove plugin files (keeps config.json under plugin_data/)
+# Remove plugin files only (preserves config & state under plugin_data)
 node scripts/uninstall.mjs
 
-# Remove plugin files AND purge all local plugin data (config, lockfile, logs)
+# Remove plugin files and purge plugin-owned data (preserves unrelated user files)
 node scripts/uninstall.mjs --purge-data
 ```
-
-The uninstaller verifies ownership of the target directory (`plugin.json` matching `agy-powertools-mods-auto-compact`), removes `~/.gemini/config/plugins/agy-powertools-mods-auto-compact/` first so a running sidecar stops cleanly instead of re-injecting, then invokes `--dispose-all` to detach live renderer listeners/UI (and clears reachable `ptmod:auto-compact:draft:*` `localStorage` entries when `--purge-data` is supplied) before deleting `~/.gemini/antigravity/plugin_data/agy-powertools-mods-auto-compact/`. Supports `--target-dir <dir>` and `--data-dir <dir>` (unconditionally protecting `agy-powertools` and shared directories).
-
-> **Window reload fallback**: If Antigravity was busy, offline, or had closed/unloaded origins during uninstall, reload the Antigravity window (or restart Antigravity) to clear any remaining in-memory renderer script. Offline browser `localStorage` keys under `ptmod:auto-compact:draft:*` (if `persistDraftBackup` was enabled) stay in browser storage until the plugin runs again or you clear them manually in DevTools.
 
 ---
 
 ## Complete Configuration Reference (`config.json`)
 
-Located at `~/.gemini/antigravity/plugin_data/agy-powertools-mods-auto-compact/config.json`. Editable via the in-UI `⚙` popover or directly on disk (hot-reloaded by the sidecar without restart). Malformed JSON is **fail-closed**: while running, the last known good config is preserved; on cold start, malformed config falls back to `mode: "off"`.
+Stored at `~/.gemini/antigravity/plugin_data/agy-auto-compact/config.json` (editable via Aux Pane, inline popover, or disk hot-reload; malformed JSON fails closed to `mode: "off"` on cold start):
 
 | Key | Type | Default | Valid Range | Description |
 |---|---|---|---|---|
-| `mode` | `string` | `"auto"` | `"auto"` \| `"confirm"` \| `"off"` | Trigger mode: `auto` (Mode A), `confirm` (Mode B), or `off` (disabled; legacy `enabled: false` without `mode` also maps to `"off"`) |
-| `percentThreshold` | `number` | `60` | `10` – `95` | Context usage percentage trigger threshold (combined with `tokenThreshold` via **OR**) |
-| `tokenThreshold` | `number` | `300000` | `10000` – `2000000` | Absolute token count trigger threshold (e.g., `300000` triggers at 300k on 1M-context models) |
-| `autoResend` | `boolean` | `true` | `true` \| `false` | Whether Mode A auto-submits the restored draft after a verified drop (`false` restores draft only; Mode B `Compact & Send` always submits) |
-| `focusPreset` | `string` | `"none"` | `"none"` \| `"coding"` \| `"research"` \| `"writing"` \| `"custom"` | Compaction focus template: `none` (plain `/compact`), `coding` (todos/paths/symbols/root-causes/rejected-options/verification), `research`, `writing`, or `custom` (`focusPrompt`; inferred `custom` for legacy configs with non-empty `focusPrompt`) |
-| `focusPrompt` | `string` | `""` | up to 500 chars | Custom focus instruction appended after native `/compact` when `focusPreset: "custom"` (control chars stripped) |
-| `persistDraftBackup` | `boolean` | `false` | `true` \| `false` | Opt-in browser `localStorage` crash draft backup (10-min TTL; off by default; disabling purges stored keys) |
-| `minGainPercent` | `number` | `5` | `1` – `50` | Minimum percentage drop required to count as meaningful compaction gain |
-| `minGainTokens` | `number` | `15000` | `1000` – `200000` | Minimum token drop required to count as meaningful compaction gain |
-| `hysteresisPercent` | `number` | `8` | `1` – `25` | Margin below threshold required to automatically clear per-conversation circuit breaker and pause state |
-| `cooldownMs` | `number` | `120000` | `5000` – `3600000` | Minimum cooldown between automatic compaction attempts in the same conversation (ms; default 2 min) |
-| `submitStartTimeoutMs` | `number` | `8000` | `1500` – `30000` | Timeout waiting for `/compact` submission confirmation (busy transition or composer clear, ms) |
-| `compactionTimeoutMs` | `number` | `180000` | `15000` – `600000` | Maximum time to wait for `/compact` to finish before aborting with draft preserved (ms; default 3 min) |
-| `idleSettleMs` | `number` | `1200` | `300` – `10000` | Continuous idle settle duration required after compaction before reading post-compact metrics (ms) |
-| `postIdleMetricWaitMs` | `number` | `4000` | `500` – `15000` | Wait window after idle settle for context metrics to leave `compactedPending` (ms) |
-| `sendReceiptTimeoutMs` | `number` | `2500` | `500` – `10000` | Timeout waiting for host send receipt after auto-resend (busy transition or composer clear, ms) |
-
----
-
-## Agy Powertools Registry Metadata (`plugins/registry.json`)
-
-Ready-to-submit entry for the Agy Powertools curated companion registry (`plugins/registry.json`):
-
-```json
-{
-  "id": "agy-powertools-mods-auto-compact",
-  "name": "agy-powertools-mods-auto-compact",
-  "author": "liangsiweiethan-wq",
-  "repoUrl": "https://github.com/liangsiweiethan-wq/agy-powertools-mods-auto-compact",
-  "releasesUrl": "https://github.com/liangsiweiethan-wq/agy-powertools-mods-auto-compact/releases",
-  "category": "extension",
-  "summary": {
-    "zh-CN": "在上下文达到自定义 % 或 Token 阈值时，自动执行原生 /compact 并在校验下降后续发原消息（支持方案 A 全自动与方案 B 发送前确认）。",
-    "en": "Triggers native Antigravity /compact at configurable % or token thresholds with verified drop and auto-resend (Mode A) or confirm-before-send banner (Mode B)."
-  },
-  "riskNote": {
-    "zh-CN": "独立社区维护。注册本地 Node.js sidecar，仅通过 127.0.0.1 本地 CDP 连接 Antigravity Hub 顶层页面并注入脚本以读取上下文、触发 /compact 与恢复草稿；零外网请求、不改 app.asar、不读取凭据或钥匙串；崩溃草稿 localStorage 备份默认关闭。",
-    "en": "Independently maintained companion mod. Registers a local Node.js sidecar connecting strictly to 127.0.0.1 local CDP on top-level Antigravity Hub pages to read context usage, submit native /compact, and restore/resend drafts; zero outbound network requests, zero app.asar edits, zero credential/keychain access; localStorage draft backup is opt-in (off by default)."
-  },
-  "legacyCompatible": false,
-  "recommendedNaming": "agy-powertools-mods-*"
-}
-```
+| `schemaVersion` | `number` | `2` | `2` | Configuration schema version |
+| `mode` | `string` | `"idle-auto"` | `"idle-auto"` \| `"pre-send-auto"` \| `"confirm"` \| `"off"` | Trigger mode |
+| `transportMode` | `string` | `"auto"` | `"auto"` \| `"rpc"` \| `"cdp"` | Dispatch transport: `auto` (LS RPC primary + CDP fallback), `rpc`, or `cdp` |
+| `percentThreshold` | `number` | `60` | `10` – `95` | Context usage percentage trigger threshold (**OR** with `tokenThreshold`) |
+| `tokenThreshold` | `number` | `240000` | `10000` – `2000000` | Absolute token trigger threshold (defaults to `240k`, ahead of ~250k silent compaction) |
+| `hysteresisDropPct` | `number` | `8` | `1` – `25` | Margin below threshold required to auto-clear pause & circuit breaker |
+| `minGainPercent` | `number` | `8` | `1` – `50` | Minimum percentage drop for meaningful compaction gain |
+| `minGainTokens` | `number` | `20000` | `1000` – `200000` | Minimum token drop for meaningful compaction gain |
+| `idleGraceMs` | `number` | `15000` | `1000` – `120000` | Visible grace countdown before `idle-auto` dispatches `/compact` (ms) |
+| `idleRecentWindowMs` | `number` | `1800000` | `60000` – `86400000` | Activity window limiting `idle-auto` to recently active conversations (ms) |
+| `maxAutoCompactions` | `number` | `2` | `1` – `10` | Compaction count after which `idle-auto` auto-demotes to Handoff guidance |
+| `autoResend` | `boolean` | `true` | `true` \| `false` | Whether `pre-send-auto` auto-submits after a verified drop |
+| `cooldownMs` | `number` | `120000` | `5000` – `3600000` | Minimum cooldown between automatic compactions per session (ms) |
+| `submitStartTimeoutMs` | `number` | `8000` | `1500` – `30000` | Timeout waiting for `/compact` start confirmation (ms) |
+| `compactionTimeoutMs` | `number` | `180000` | `15000` – `600000` | Maximum wait for `/compact` completion (ms) |
+| `idleSettleMs` | `number` | `1200` | `300` – `10000` | Post-compaction idle stability window (ms) |
+| `postIdleMetricWaitMs` | `number` | `6000` | `500` – `30000` | Post-idle window waiting for updated metrics (ms) |
+| `sendReceiptTimeoutMs` | `number` | `4000` | `500` – `30000` | Timeout confirming resend delivery (ms) |
+| `outboxTtlMs` | `number` | `600000` | `30000` – `3600000` | Active TTL before unsent outbox items transition to `expired` (kept on disk for manual retry/discard) |
+| `persistOutboxWal` | `boolean` | `true` | `true` \| `false` | Persist queued drafts as `0o600` WAL files (`false` keeps RAM-only) |
+| `focusPreset` | `string` | `"none"` | `"none"` \| `"coding"` \| `"research"` \| `"writing"` \| `"handoff"` \| `"custom"` | Compaction focus preset |
+| `focusPrompt` | `string` | `""` | up to 500 chars | Custom focus text when `focusPreset` is `"custom"` |
+| `notifications.enabled` | `boolean` | `true` | `true` \| `false` | Master toggle for hook desktop notifications |
+| `notifications.onRehydrate` | `boolean` | `true` | `true` \| `false` | Notify after post-compact rehydration |
+| `notifications.onMultiCompaction` | `boolean` | `true` | `true` \| `false` | Include new-session alert at `>= 2` compactions |
+| `notifications.onWatermark` | `boolean` | `false` | `true` \| `false` | Desktop alerts at 150k/280k/400k tiers (off by default in v2) |
+| `reanchorNote` | `string` | `""` | up to 2000 chars | Local inline override for the `PreInvocation` post-compact state anchor |
+| `reanchorFile` | `string` | `""` | up to 512 chars | Local file override for the `PreInvocation` post-compact state anchor |
 
 ---
 

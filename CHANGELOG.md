@@ -1,35 +1,54 @@
 # Changelog
 
-All notable changes to `agy-powertools-mods-auto-compact` are documented in this file.
+All notable changes to `agy-auto-compact` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [2.0.0] - 2026-12-07
+
+### Added
+
+- **Standalone Unified Plugin Identity (`agy-auto-compact`)**:
+  - Upgraded from a Powertools-coupled mod (`agy-powertools-mods-auto-compact` v1.0.0) into an independent, zero-dependency Antigravity v2 companion plugin combining pre-compact orchestration, zero-loss cross-tab message recovery, Aux Pane dashboard, and post-compact `PreInvocation` rehydration.
+  - Automatic first-run read/import migration (`migrateLegacyConfigIfNeeded`) from `../agy-powertools-mods-auto-compact/config.json` (bumping stale `postIdleMetricWaitMs <= 3000` to `6000`, translating legacy `mode: "auto"` to `"pre-send-auto"`, removing legacy `enabled`/`hysteresisPercent`/`persistDraftBackup` shims, and setting `schemaVersion: 2`).
+- **SSOT Telemetry & Hybrid Fallback (`src/sidecar/{ls-client,protobuf,sqlite-reader,telemetry-store}.mjs`)**:
+  - Primary telemetry via Language Server Connect-RPC (`GetAllCascadeTrajectories`, incremental `GetCascadeTrajectoryGeneratorMetadata` with `includeMessages: false`, `GetCascadeTrajectorySteps`) with per-`(method, cascadeId, offset)` single-flight deduplication and `BigInt` timestamp parsing.
+  - Read-only `node:sqlite` (`DatabaseSync(..., { readOnly: true })`) + self-contained protobuf wire decoder fallback (`conversations/<id>.db`: `gen_metadata`, `steps` `step_type=23`, `trajectory_meta`) when LS RPC is busy/unavailable.
+  - Plan-Execute orchestrator planner promotion, `compactedPending` immediate drop estimation with 60s deadlock breaker, and 30-item `recentOutcomes` ring buffer.
+- **Idle-Safepoint Compaction FSM & Dual-Axis Evaluation (`src/sidecar/compaction-fsm.mjs`)**:
+  - Clock-injectable per-`cascadeId` FSM (`IDLE | ARMED | GRACE_WAIT | DISPATCHING | COMPACTING | SETTLING | COOLDOWN | CIRCUIT_OPEN`) implementing all 5 safety invariants: `BOOT_EXEMPT`, transition-only `RUNNING -> IDLE` trigger (skipping `CANCELING`, subtrajectories, and stale sessions beyond `idleRecentWindowMs`), global concurrency cap `= 1` with visible `idleGraceMs` countdown (`15s`) + `snoozeByTyping` + 1-click Cancel/Pause, auto-demotion to Handoff recommendation at `compactionCount >= maxAutoCompactions` (`2`), and monotonic `dispatchEpoch` fencing + hysteresis auto-unlock.
+  - Supports `idle-auto` (new default), `pre-send-auto`, `confirm`, and `off` modes, plus manual `compactNow` and `armWhenIdle`.
+- **Transactional WAL Outbox & Adaptive Dual-Transport (`src/sidecar/{outbox-wal,dispatch-transport}.mjs`)**:
+  - Durable `0o600` WAL persistence (`persistOutboxWal: true`, `outboxTtlMs: 600000`) with `ack-before-clear` interception, `sending -> unknown` crash reconciliation, `.corrupt.<ts>` quarantine, `expired` retention for unsent TTL items, `shredAndUnlink()` zero-fill cleanup strictly on verified `sent` / explicit `discard`, native pass-through for oversized (`> 16 KiB`) drafts, and full Lexical-to-`TextOrScopeItem[]` serialization (`\n\n` multiline, `autolink`, decimal/alpha/roman `list`, `ghost-text` stripping, `@file`/`@folder` `ContextScopeItem`).
+  - Adaptive `transportMode: "auto"` (`lsClient.sendUserCascadeMessage` primary with `[/compact](slashCommand;compact)`, preserved `userConfig`, `MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE`, and 3-state `sent | failed | unknown` trajectory verification without blind CDP replay on ambiguous network timeouts; thin CDP `ClipboardEvent('paste')` fallback with `[data-lexical-decorator="true"]` leak rollback).
+- **Hardened CDP Bridge & Modular Renderer (`src/sidecar/{cdp-client,cdp-bridge}.mjs`, `src/renderer/`)**:
+  - Loopback-only CDP with exponential backoff + target quarantine (`30s -> 60s -> 120s -> 300s`) on `Page.getFrameTree` timeouts, `bridgeNonce` + 16 KiB limit + rate limiting, and incremental `applyState` JSON pushes without bundle re-injection.
+  - Real browser ES modules (`i18n`, `composer-adapter`, `pill-ui`, `bridge-client`) assembled via `bundle.mjs` (`<= 35 KB` IIFE), `MutationObserver` DOM mounting (zero 500ms idle polling), path-safe slash regex, ultra-short confirmation word bypass, and `24.3% · 124k/512k` pill telemetry.
+- **Official Antigravity Aux Pane Dashboard (`src/ui/`)**:
+  - `has_web_ui: true` (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) loopback HTTP server with `timingSafeEqual` token auth and `SafeContentFrame blob:` assets displaying live sessions, outbox recovery queue, unified auto-save settings, collapsible Advanced section, 1-click Handoff Brief generator, recent outcomes, and live doctor telemetry.
+- **Integrated `PreInvocation` Rehydration Hook (`hooks.json`, `src/hook/`)**:
+  - Modularized `agy-context-guard` (`<= 12 KB` UTF-8 cap, fork ancestor lineage, modified files, repo rule paths, `agy-transcript-search_fts` lookup hint) with disjoint `rehydrate-state/<cid>.json` ownership, read-only legacy state import from `../agy-context-guard/state/<cid>.json`, dual-marker deduplication (`[AGY-CONTEXT-GUARD REHYDRATE` + `[AGY-AUTO-COMPACT REHYDRATE`), neutral open-source default re-anchor (`config.reanchorNote` / `config.reanchorFile` override), panic-free plain `systemMessage` output (zero `metadata`), and configurable notification toggles (`onWatermark` defaults `false`).
+- **Diagnostics, Static Gates & Release Automation (`scripts/`, `.github/workflows/`, `AGENTS.md`)**:
+  - Added `scripts/check.mjs` (recursive syntax check, `<= 400` LOC gate, forbidden-sink lint, `README`/`DEFAULT_CONFIG` parity check, bundle hash smoke check) and `scripts/doctor.mjs` (read-only live LS/SQLite/CDP/lock/config/panic diagnostic).
+  - Upgraded `scripts/install.mjs` (atomic staging + rollback, legacy dir pruning, Node `>= 22.17.0` + `node:sqlite` check) & `scripts/uninstall.mjs` (Windows `EBUSY` retry, selective `--purge-data`), added `docs/ARCHITECTURE.md`, `AGENTS.md`, `assets/logo.svg`, and `.github/workflows/release.yml`.
+
+### Removed
+
+- Removed the monolithic 4,815-line template-literal `lib/renderer-script.mjs` and 6,477-line `test/auto-compact.test.mjs`, replacing them with modular `src/` files and fast fake-clock `test/{unit,contract,fault-injection}/` suites.
+- Removed React Fiber context-usage guessing, 6,000-hook `capturePinnedSendMessage` closure walking, 500ms idle DOM polling, and `buildMarkdown` dead code in the hook.
 
 ## [1.0.0] - 2026-12-06
 
 ### Added
 
 - **Mode A (`auto`) — Two-Phase Auto `/compact` & Verified Auto-Resend**:
-  - Intercepts normal message sends (`Enter`, `Cmd/Ctrl+Enter`, Send button) when context usage crosses `percentThreshold` (`%`) **or** `tokenThreshold` (tokens).
-  - Inserts a genuine Antigravity Lexical `contextScopeItemMention` (v2.38.0, rejecting `@contextScopeItemMention` fallback text) or `beautifulMention` `/compact` node (`SLASH_COMMAND_TYPE_SYSTEM` metadata, with native slash-menu fallback and chip verification) and optional focus retention instruction — never submits literal plain text `"/compact"`.
-  - **Compaction Focus Presets (`focusPreset`)**: Built-in high-density presets (`none` | `coding` | `research` | `writing` | `custom`) with up to 500-character custom focus instructions (`sanitizeFocusPrompt`).
-  - Captures and restores Lexical `EditorState`, plain text, and media attachments with pre-compact detach verification (`media.readError` fail-closed guard) and post-compact round-trip verification (`attachmentsMatch` via `WeakMap` token identity).
-  - **Zero-Loss Recovery Queue & Dirty-Safe Restore (`pendingRestoresByCascade`)**: Restores plain-text drafts via Lexical `setComposerLines` (`dirtyLeaves` host sync) and `@` rich-node drafts via `setEditorState` + selection `le.update`, settles 180ms past host `input-draft-sync` debounce before resend, queues drafts across navigation/timeout/cancel/occupation/unconfirmed-receipt without discarding, auto-backfills on return to an empty composer while retaining the persistent recovery bar, and enforces a 4.5s Phase 2 no-busy floor unless significant usage drop is already confirmed.
-  - Evaluates verified post-compact drop including `compactedPending` (`post-compact-estimate`) unlock when below both thresholds with significant gain or `observedBusy && hasAnyDrop` (exiting Phase 3 cleanly), supports `autoResend: false`, confirms send receipt (`sendReceiptTimeoutMs`), and supports cancellation at any point including the 180ms pre-resend settle window.
-  - Full per-conversation isolation by `cascadeId` (jobs, pause state, cooldown, circuit breaker, hysteresis auto-unlock, scoped draft restore buttons, and `f.alternate` + `data.conversationId` + `stateRev` ranked React fiber context reader).
+  - Intercepted normal message sends (`Enter`, `Cmd/Ctrl+Enter`, Send button) when context usage crossed `percentThreshold` (`%`) or `tokenThreshold` (tokens).
+  - Inserted native Antigravity Lexical `contextScopeItemMention` / `beautifulMention` `/compact` chips with `focusPreset` presets (`none` | `coding` | `research` | `writing` | `custom`), captured/detached attachments, verified post-compact drop (`compactedPending`, `minGainPercent`, `minGainTokens`), restored drafts via `setComposerLines` / `setEditorState`, and supported per-`cascadeId` `pendingRestoresByCascade` recovery queues.
 - **Mode B (`confirm`) — Non-Disruptive Confirm-Before-Send Banner**:
-  - Leaves composer draft and attachments untouched, includes an inline editable focus prompt pre-filled from the active `focusPreset`, and offers `压缩后发送`, `本次直接发送`, `本会话暂停`, and `取消` / `Esc`.
-- **In-UI Settings Popover (`⚙`) & Status Badge**:
-  - Always-reachable inline settings badge and popover above the composer (including `off` mode and below threshold) for mode, `%`/token thresholds, `autoResend`, opt-in `persistDraftBackup`, compaction focus preset dropdown + conditional custom input, live usage telemetry, last compaction stats, and manual `/compact` trigger.
-  - Atomic persistence to `config.json` via verified top-frame CDP `Runtime.addBinding` (`__ptModAutoCompactBridge`) with save acknowledgement (`onBridgeSaveResult`) and hot config propagation (`setConfig`) without disposing active jobs or accumulating `Page.addScriptToEvaluateOnNewDocument` registrations.
-- **Hardened Sidecar & Cross-Platform Tooling**:
-  - Loopback-only CDP client (`127.0.0.1`, direct `node:http` bypassing proxy env vars, redirect rejection, `/json/version` check, strict `validateCdpWsUrl`, top-level Hub target & default execution-context guard).
-  - Fail-closed `config.json` loading and atomic directory-mutex-guarded exclusive single-instance heartbeat lock (`runtime.lock.json` with lock-loss self-stop).
-  - Strictly read-only, allowlist-redacted diagnostic CLI (`npm run probe` / `--probe --verbose`) and verified live renderer cleanup (`--dispose-all`).
-  - Cross-platform install (`scripts/install.mjs` with `plugin.json` ownership guard), clean uninstall (`scripts/uninstall.mjs [--purge-data]` with backup purge ordering), privacy/safety scanner (`scripts/privacy-scan.mjs`), `node:test` + `node:vm` test suite, and GitHub Actions CI matrix across Linux, macOS, and Windows on Node 22 & 24 (Node `>=22.4.0`).
-  - Bilingual documentation (`README.md`, `README_EN.md`) and security/privacy policy (`SECURITY.md`) compliant with Agy Powertools `COMPANION_PLUGINS.md`.
+  - Presented inline confirmation banner with editable focus prompt and `压缩后发送`, `本次直接发送`, `本会话暂停`, and `取消` / `Esc`.
+- **In-UI Settings Popover & Hardened Sidecar**:
+  - Inline settings popover synced via `__ptModAutoCompactBridge`, loopback-only CDP client, directory-mutex heartbeat lock (`runtime.lock.json`), `--probe` read-only CLI, cross-platform installer/uninstaller, privacy scanner, bilingual docs, and 3-OS GitHub Actions CI.
 
 ### Fixed
 
-- **Antigravity v2.38.0 `contextScopeItemMention` & Health Telemetry**: Added `isCompactMentionNode` supporting both `contextScopeItemMention` (accepting `[/compact](slashCommand;compact)` and numeric proto3 enum `type === 1` alongside `SLASH_COMMAND_TYPE_SYSTEM`, rejecting `'@contextScopeItemMention'` fallback text) and `beautifulMention`, prioritized `contextScopeItemMention` in Strategy A with `beautifulMention` and slash-menu fallback, skipped manual `[...](slashCommand;...)` chips in `handleSubmitEvent`, recognized leftover `[/compact](slashCommand;compact)` in `safeRestoreSnapshot`, aborted `/compact` insertion cleanly if the user types during wait without clearing new text, and exposed/redacted `health.hasContextScopeMention`.
-- **Context Usage & Plan-Execute Alignment (`!compactedPending`)**: Unified `readDomContextUsage` and `buildUnifiedProbeExpression` to align `estimatedUsedTokens`, non-`compacted` `[data-testid="context-usage-indicator"]` `aria-label` percentages, and Plan-Execute (`hasOrchestrator`) active planner promotion (`model-selector-trigger` matching via `matchesModelTriggerLabel`, maximum `compactions`, and `maxTokens` tie-break) while keeping `compactedPending`, `isCurrent.role === 'planner'`, and card-scoped queries (`card.querySelector(...)` when `card` is present) strictly isolated from sibling cards.
-- **Recovery Queue, Send-Receipt & Sidecar/Lock Hardening**: Pruned expired `pendingRestoresByCascade` entries past `DRAFT_TTL_MS`, gated busy+empty auto-clear on explicit manual submit (`manualSubmitSeenAt`), preserved `pendingRestoresByCascade` across hot `buildHash` upgrades (`__ptModAutoCompactHandoff`), awaited `submitRes.promise` settlement in `waitForSendReceipt` even after immediate composer clear, preserved `autoBackfilled` across route switches for `fallback-restored` / `receipt-unconfirmed` / `cancelled`, switched `computeEngineHash` to SHA-256 over version + rendered script body, failed closed on `Page.getFrameTree` / non-matching `topFrameId` contexts, mutex-guarded `lock.touch()`/`lock.release()` (`withGuardDir` + 3-strike sidecar exit on `lock-touch-failed`), added a 30s `rejectedTargets` DOM-probe negative cache (invalidated on URL change), and serialized per-target script/config updates via `entry.syncChain`.
+- Hardened v2.38.0 `contextScopeItemMention` handling, Plan-Execute orchestrator active planner promotion, recovery queue TTL pruning, send-receipt settlement, SHA-256 engine hashing, top-frame CDP context locking, and `syncChain` serialization.

@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node-version: [22, 24]
+        node-version: ['22.17.0', 22, 24]
 
     steps:
       - name: Checkout repository
@@ -25,10 +25,10 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
 
-      - name: Syntax check
+      - name: Syntax, LOC, sink, and doc sync checks
         run: npm run check
 
-      - name: Run unit and renderer harness tests
+      - name: Run unit, contract, and fault-injection tests
         run: npm test
 
       - name: Privacy and manifest scan
@@ -45,11 +45,12 @@ jobs:
           import { join } from 'node:path';
 
           const sandbox = mkdtempSync(join(tmpdir(), 'agy-auto-compact-smoke-'));
-          const targetDir = join(sandbox, 'plugins', 'agy-powertools-mods-auto-compact');
-          const dataDir = join(sandbox, 'plugin_data', 'agy-powertools-mods-auto-compact');
+          const targetDir = join(sandbox, 'plugins', 'agy-auto-compact');
+          const dataDir = join(sandbox, 'plugin_data', 'agy-auto-compact');
           const env = {
             ...process.env,
             ANTIGRAVITY_CDP_PORT_FILE: join(sandbox, 'nonexistent-DevToolsActivePort'),
+            ANTIGRAVITY_APP_DATA_DIR: sandbox,
           };
 
           try {
@@ -60,11 +61,16 @@ jobs:
 
             for (const rel of [
               'plugin.json',
+              'hooks.json',
               'package.json',
               'LICENSE',
-              'lib/config.mjs',
-              'sidecars/auto-compact/main.mjs',
+              'assets/logo.svg',
               'sidecars/auto-compact/sidecar.json',
+              'sidecars/auto-compact/main.mjs',
+              'src/hook/pre-invocation.mjs',
+              'src/shared/constants.mjs',
+              'src/renderer/bundle.mjs',
+              'src/ui/aux-server.mjs',
             ]) {
               assert.equal(existsSync(join(targetDir, rel)), true, `Expected installed file: ${rel}`);
             }
@@ -73,8 +79,46 @@ jobs:
               assert.equal(existsSync(join(targetDir, excluded)), false, `Unexpected non-runtime entry: ${excluded}`);
             }
 
-            mkdirSync(dataDir, { recursive: true });
+            mkdirSync(join(dataDir, 'rehydrate-state'), { recursive: true });
+            mkdirSync(join(dataDir, 'outbox'), { recursive: true });
             writeFileSync(join(dataDir, 'config.json'), '{}\n', 'utf8');
+            writeFileSync(
+              join(dataDir, 'rehydrate-state', 'conv-smoke-001.json'),
+              JSON.stringify({
+                checked_offset: 128,
+                last_rehydrated_checkpoint: 10,
+                compaction_count: 1,
+                active_tokens: 120000,
+              }) + '\n',
+              'utf8',
+            );
+            writeFileSync(
+              join(dataDir, 'rehydrate-state', 'user-note.json'),
+              JSON.stringify({ custom: 'preserve-rehydrate' }) + '\n',
+              'utf8',
+            );
+            writeFileSync(
+              join(dataDir, 'outbox', 'conv-smoke-001.json'),
+              JSON.stringify({
+                originCascadeId: 'conv-smoke-001',
+                items: [
+                  {
+                    clientMessageId: 'ci-smoke-1',
+                    originCascadeId: 'conv-smoke-001',
+                    createdAt: 1700000000000,
+                    status: 'queued',
+                    text: 'smoke',
+                  },
+                ],
+              }) + '\n',
+              'utf8',
+            );
+            writeFileSync(
+              join(dataDir, 'outbox', 'user-custom.json'),
+              JSON.stringify({ custom: 'preserve-outbox' }) + '\n',
+              'utf8',
+            );
+            writeFileSync(join(dataDir, 'user-note.txt'), 'preserve', 'utf8');
 
             execFileSync(
               process.execPath,
@@ -83,7 +127,25 @@ jobs:
             );
 
             assert.equal(existsSync(targetDir), false, 'Target directory should be removed after uninstall');
-            assert.equal(existsSync(dataDir), false, 'Data directory should be removed with --purge-data');
+            assert.equal(existsSync(join(dataDir, 'config.json')), false, 'config.json should be purged');
+            assert.equal(existsSync(join(dataDir, 'rehydrate-state', 'conv-smoke-001.json')), false, 'owned rehydrate-state should be purged');
+            assert.equal(existsSync(join(dataDir, 'outbox', 'conv-smoke-001.json')), false, 'owned outbox should be purged');
+            assert.equal(existsSync(join(dataDir, 'rehydrate-state', 'user-note.json')), true, 'unrelated JSON in rehydrate-state/ must be preserved');
+            assert.equal(existsSync(join(dataDir, 'outbox', 'user-custom.json')), true, 'unrelated JSON in outbox/ must be preserved');
+            assert.equal(existsSync(join(dataDir, 'user-note.txt')), true, 'Unrelated user files in dataDir must be preserved');
+
+            rmSync(join(dataDir, 'user-note.txt'));
+            rmSync(join(dataDir, 'rehydrate-state', 'user-note.json'));
+            rmSync(join(dataDir, 'outbox', 'user-custom.json'));
+            writeFileSync(join(dataDir, 'config.json'), '{}\n', 'utf8');
+            execFileSync(process.execPath, ['scripts/install.mjs', '--target-dir', targetDir], { stdio: 'inherit', env });
+            execFileSync(
+              process.execPath,
+              ['scripts/uninstall.mjs', '--target-dir', targetDir, '--data-dir', dataDir, '--purge-data'],
+              { stdio: 'inherit', env },
+            );
+            assert.equal(existsSync(targetDir), false, 'Target directory should be removed after second uninstall');
+            assert.equal(existsSync(dataDir), false, 'Empty data directory should be removed with --purge-data');
           } finally {
             rmSync(sandbox, { recursive: true, force: true });
           }

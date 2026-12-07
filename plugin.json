@@ -1,9 +1,11 @@
 {
-  "name": "agy-powertools-mods-auto-compact",
-  "displayName": "Auto Compact",
-  "version": "1.0.0",
+  "name": "agy-auto-compact",
+  "displayName": "AGY Auto Compact",
+  "version": "2.0.0",
+  "description": "Zero-dependency Antigravity v2 companion plugin combining idle-safepoint and pre-send auto /compact, transactional WAL outbox for zero-loss cross-tab resend, Aux Pane dashboard, and lean post-compaction PreInvocation rehydration.",
+  "logo": "assets/logo.svg",
   "author": "liangsiweiethan-wq",
-  "repository": "https://github.com/liangsiweiethan-wq/agy-powertools-mods-auto-compact",
-  "homepage": "https://github.com/liangsiweiethan-wq/agy-powertools-mods-auto-compact",
-  "description": "Companion mod for Antigravity: Mode A (auto two-phase /compact + resend) & Mode B (confirm before send) on configurable %/token thresholds."
+  "homepage": "https://github.com/liangsiweiethan-wq/agy-auto-compact",
+  "repository": "https://github.com/liangsiweiethan-wq/agy-auto-compact",
+  "license": "MIT"
 }

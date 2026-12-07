@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node-version: ['22.17.0', 24]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Syntax, LOC, sink, and doc sync checks
+        run: npm run check
+
+      - name: Run full test suite
+        run: npm test
+
+      - name: Privacy and manifest scan
+        run: npm run privacy-check
+
+  package:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22.17.0
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.17.0'
+
+      - name: Build clean runtime bundle and checksums
+        id: pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ -z "$VERSION" || "$GITHUB_REF_TYPE" != "tag" ]]; then
+            VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
+          fi
+          STAGE_ROOT="${RUNNER_TEMP}/release-stage"
+          OUT_DIR="${RUNNER_TEMP}/release-artifacts"
+          rm -rf "${STAGE_ROOT}" "${OUT_DIR}"
+          mkdir -p "${STAGE_ROOT}" "${OUT_DIR}"
+
+          node scripts/install.mjs --target-dir "${STAGE_ROOT}/agy-auto-compact"
+          tar -C "${STAGE_ROOT}" -czf "${OUT_DIR}/agy-auto-compact-v${VERSION}.tar.gz" agy-auto-compact
+          (cd "${STAGE_ROOT}" && zip -rq "${OUT_DIR}/agy-auto-compact-v${VERSION}.zip" agy-auto-compact)
+          (cd "${OUT_DIR}" && sha256sum "agy-auto-compact-v${VERSION}.tar.gz" "agy-auto-compact-v${VERSION}.zip" > SHA256SUMS.txt)
+          (cd "${OUT_DIR}" && sha256sum -c SHA256SUMS.txt)
+          cat > "${OUT_DIR}/RELEASE_NOTES.md" <<NOTES
+          ## AGY Auto Compact v${VERSION}
+
+          ### Install from Release Archive
+          1. Verify checksums: \`sha256sum -c SHA256SUMS.txt\`
+          2. Extract directly into \`~/.gemini/config/plugins/\` (release archives contain the runtime payload only and exclude \`scripts/\` & \`test/\`):
+             \`tar -xzf agy-auto-compact-v${VERSION}.tar.gz -C ~/.gemini/config/plugins/\`
+          3. Enable and restart Antigravity: \`agy plugin enable agy-auto-compact\`
+
+          ### Install from Source Clone
+          \`git clone https://github.com/liangsiweiethan-wq/agy-auto-compact.git && cd agy-auto-compact && npm run install-plugin\`
+          NOTES
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "out_dir=${OUT_DIR}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload checksummed release artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: ${{ steps.pkg.outputs.out_dir }}/RELEASE_NOTES.md
+          files: |
+            ${{ steps.pkg.outputs.out_dir }}/agy-auto-compact-v${{ steps.pkg.outputs.version }}.tar.gz
+            ${{ steps.pkg.outputs.out_dir }}/agy-auto-compact-v${{ steps.pkg.outputs.version }}.zip
+            ${{ steps.pkg.outputs.out_dir }}/SHA256SUMS.txt
+          generate_release_notes: true

@@ -1,0 +1,118 @@
+:root {
+  color-scheme: light dark;
+  --agy-ac-bg: var(--background, #0f1115);
+  --agy-ac-fg: var(--foreground, #e5e7eb);
+  --agy-ac-card: var(--card, rgba(255, 255, 255, 0.04));
+  --agy-ac-border: var(--border, rgba(128, 128, 128, 0.28));
+  --agy-ac-muted: var(--muted-foreground, #9ca3af);
+  --agy-ac-primary: var(--primary, #2563eb);
+  --agy-ac-secondary: var(--secondary, rgba(128, 128, 128, 0.14));
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --agy-ac-bg: var(--background, #ffffff);
+    --agy-ac-fg: var(--foreground, #111827);
+    --agy-ac-card: var(--card, #f9fafb);
+    --agy-ac-border: var(--border, rgba(15, 23, 42, 0.14));
+    --agy-ac-muted: var(--muted-foreground, #6b7280);
+    --agy-ac-secondary: var(--secondary, #f3f4f6);
+  }
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 12px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  background: var(--agy-ac-bg);
+  color: var(--agy-ac-fg);
+}
+
+.agy-ac-aux-root { display: flex; flex-direction: column; gap: 12px; max-width: 920px; margin: 0 auto; }
+.agy-ac-header, .agy-ac-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.agy-ac-title { margin: 0; font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.agy-ac-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.agy-ac-card {
+  background: var(--agy-ac-card);
+  border: 1px solid var(--agy-ac-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.agy-ac-card h2 { margin: 0; font-size: 13px; font-weight: 600; }
+.agy-ac-muted { color: var(--agy-ac-muted); font-size: 12px; }
+.agy-ac-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--agy-ac-border);
+  font-size: 11px;
+  background: var(--agy-ac-secondary);
+}
+.agy-ac-badge[data-tone="ok"] { border-color: #10b981; color: #10b981; }
+.agy-ac-badge[data-tone="warn"] { border-color: #f59e0b; color: #f59e0b; }
+.agy-ac-badge[data-tone="err"] { border-color: #ef4444; color: #ef4444; }
+.agy-ac-btn {
+  border: 1px solid var(--agy-ac-border);
+  background: transparent;
+  color: inherit;
+  border-radius: 6px;
+  padding: 4px 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.agy-ac-btn:hover { background: var(--agy-ac-secondary); }
+.agy-ac-btn[data-primary="true"] { background: var(--agy-ac-primary); border-color: transparent; color: #fff; }
+.agy-ac-linkbtn {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--agy-ac-primary);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-align: left;
+}
+.agy-ac-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.agy-ac-table th, .agy-ac-table td {
+  text-align: left;
+  padding: 6px 6px;
+  border-bottom: 1px solid var(--agy-ac-border);
+  vertical-align: middle;
+}
+.agy-ac-table th { color: var(--agy-ac-muted); font-weight: 500; font-size: 11px; }
+.agy-ac-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 8px; }
+.agy-ac-field { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.agy-ac-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
+.agy-ac-in, .agy-ac-area {
+  width: 100%;
+  border: 1px solid var(--agy-ac-border);
+  background: var(--agy-ac-bg);
+  color: inherit;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.agy-ac-area { min-height: 82px; font-family: ui-monospace, SFMono-Regular, monospace; resize: vertical; }
+.agy-ac-pre {
+  margin: 0;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--agy-ac-border);
+  background: var(--agy-ac-bg);
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 11px;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.agy-ac-adv summary { cursor: pointer; font-size: 12px; color: var(--agy-ac-muted); user-select: none; }
+.agy-ac-toast { font-size: 12px; color: #10b981; }
