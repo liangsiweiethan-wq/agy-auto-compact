@@ -3,7 +3,7 @@ import http from 'node:http';
 import { join } from 'node:path';
 import { resolveAppDataDir } from '../shared/config.mjs';
 import { defaultIsPidAlive } from '../shared/lock.mjs';
-import { isLoopbackUrl } from '../shared/util.mjs';
+import { isLoopbackUrl, safeErrorMessage } from '../shared/util.mjs';
 import { isDeterministicPreAcceptError } from './transport-verify.mjs';
 
 const MAX_RPC_BYTES = 32 * 1024 * 1024;
@@ -306,7 +306,7 @@ export async function extractCascadeConfigForMessage(lsClient, cascadeId, stepIn
     return {
       ok: false,
       cascadeConfig: null,
-      reason: String(err?.code || err?.message || 'rpc-error'),
+      reason: err?.code ? String(err.code) : (Number.isInteger(err?.status) ? `http-${err.status}` : safeErrorMessage(err, 80)),
       isPreAccept: isDeterministicPreAcceptError(err),
     };
   }

@@ -55,10 +55,12 @@ function mkUi({ document: doc = G.document, window: win = G.window, navigator: n
         rc(b, mk('div', '', t('ct', { usage: uTxt })), row(t('fp'), ps, ip), acts(btn(t('cc'), cfId('submit'), () => ac('confirmCompact', { snapshot: cf.snapshot, [FP]: ps.value, [FM]: ip.value }), 1), btn(t('bo'), cfId('bypass'), () => { const sn = cf.snapshot; cf = null; ac('bypassOnce', { snapshot: sn }); r1(); }), btn(t('ca'), cfId('cancel'), () => { cf = null; ac('cancelConfirm'); r1(); })));
       });
       show('settings', sO, b => {
-        const num = (id, min, max, v) => inp(id + '-input', 'in', { type: 'number', min, max }, v),
-          mS = sel(MODES, c.mode || 'idle-auto', loc, 'mode-select', 'm'), pN = num('percent', 10, 95, c.percentThreshold ?? 60), tN = num('token', 10, 2000, rd((c.tokenThreshold ?? 240000) / 1000)), gN = num('grace', 3, 120, rd((c.idleGraceMs ?? 15000) / 1000)),
-          fS = pS('focus-preset', c[FP]), fI = pI('focus-prompt', c[FM]);
-        rc(b, row(t('ml'), mS), row(t('tl'), acts(pN, '%/', tN, 'k')), row(t('gl'), gN), row(t('fp'), fS, fI), acts(btn(t('sv'), 'save-btn', () => onSaveConfig({ mode: mS.value, percentThreshold: +pN.value || 60, tokenThreshold: (+tN.value || 240) * 1000, idleGraceMs: (+gN.value || 15) * 1000, [FP]: fS.value, [FM]: fI.value }), 1), btn(t('oa'), 'open-aux', () => onOpenAuxPane()), btn(t('cl'), 'close-settings', () => { sO = 0; r1(); })));
+        const d = {}, tk = (e, k, ev = 'input', f = v => v) => (on(e, ev, () => { const v = f(e.value); v === void 0 ? delete d[k] : (d[k] = v); }), e),
+          iv = (a, z, m = 1) => s => { s = String(s).trim(); const n = +s; return s && !(n % 1) && n >= a && n <= z ? n * m : void 0; },
+          num = (id, a, z, k, fb, m = 1) => tk(inp(id + '-input', 'in', { type: 'number', min: a, max: z }, rd((c[k] ?? fb) / m)), k, 'input', iv(a, z, m)),
+          mS = tk(sel(MODES, c.mode || 'idle-auto', loc, 'mode-select', 'm'), 'mode', 'change'), pN = num('percent', 10, 95, 'percentThreshold', 60), tN = num('token', 10, 2e3, 'tokenThreshold', 24e4, 1e3), gN = num('grace', 1, 120, 'idleGraceMs', 15e3, 1e3),
+          fS = tk(pS('focus-preset', c[FP]), FP, 'change'), fI = tk(pI('focus-prompt', c[FM]), FM);
+        rc(b, row(t('ml'), mS), row(t('tl'), acts(pN, '%/', tN, 'k')), row(t('gl'), gN), row(t('fp'), fS, fI), acts(btn(t('sv'), 'save-btn', () => { for (const _ in d) return onSaveConfig({ ...d }); }, 1), btn(t('oa'), 'open-aux', () => onOpenAuxPane()), btn(t('cl'), 'close-settings', () => { sO = 0; r1(); })));
       });
       show('pill', 1, pill => {
         const dot = c.mode === 'off' ? 'OFF' : s.circuitOpen ? 'CIRCUIT_OPEN' : (!s.paused && capped && fsm === 'IDLE' ? 'CAPPED' : fsm),

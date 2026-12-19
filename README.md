@@ -36,7 +36,7 @@
 - **`transportMode: "auto"`（默认）**：
   - 优先使用 `lsClient.sendUserCascadeMessage` 直接向原 `cascadeId` 发送原生 `/compact`（`[/compact](slashCommand;compact)` + 复制自 `lastUserInputStepIndex` 的 `userConfig`），并通过 `MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE` 在后台原会话无损排队续发，**即使用户在压缩途中切换标签页也不会串发到其他会话**。
   - 若 LS RPC 拒绝、超时或检测到前端尚未同步的本地覆盖设置，在 `"auto"` 模式下自动回退到 CDP `ClipboardEvent('paste')` 原生斜杠粘贴（严格校验 `[data-lexical-decorator="true"]` 芯片存在性，泄漏即回滚，绝不发送纯文本 `"/compact"`）。
-- **WAL 保护与 3 态确认（`sent` / `failed` / `unknown` / `expired`）**：
+- **WAL 保护与送达三态（`sent` / `failed` / `unknown`）**：`expired` 另表示尚未发送的队列条目过期，不是送达结果。
   - 所有待续发草稿（支持 `\n\n` 多段、自动链接、数字/字母/罗马数字列表、剥离 `ghost-text`、`@file`/`@folder` `ContextScopeItem` 与媒体附件）在收到 Sidecar WAL 落盘确认（`ack-before-clear`）后才清空输入框；未持久化时（`persistOutboxWal: false`）仅驻留 Sidecar 内存，开启时以 `0o600` 原子写入 `PLUGIN_DATA/outbox/`。
   - **超大草稿直通例外（`> 16 KiB`）**：经精简冗余 `lexicalJSON` 后仍超过 `16,384` 字节的超大预发送草稿，或附件读取报错时，为绝不截断/丢弃正文，发送前同步校验会自动跳过拦截，交由 Antigravity 原生发送通道直接送出。
   - 崩溃重启时未决 `sending` 条目降级为 `unknown`，损坏的 WAL 保留为 `.corrupt.<ts>`；超过 `outboxTtlMs`（`600000` ms，10 分钟）仍未发出的条目仅标记 `status: "expired"` 并**继续保留在磁盘与 Aux Pane 队列中**，绝不静默覆写销毁——仅在确认 `clientMessageId` 已落盘（`sent`）或用户显式 `discard` 后才调用 `shredAndUnlink()` 零字节覆写清理。

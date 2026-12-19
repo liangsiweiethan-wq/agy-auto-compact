@@ -320,7 +320,9 @@ function printHuman(report) {
   console.log(`- SQLite Fallback: readable=${report.sqlite.readable} (steps=${report.sqlite.stepCount}, gens=${report.sqlite.generationsCount}, checkpoints=${report.sqlite.checkpointStepsCount})`);
   console.log(`- CDP Hub: browserOk=${report.cdp.browserOk} (targets=${report.cdp.targetsCount}, quarantine=${report.cdp.quarantine.length}, proxyHazard=${report.cdp.proxyHazard})`);
   console.log(`- Sidecar Lock: pid=${report.lock.pid ?? 'none'} (active=${report.lock.active}, stale=${report.lock.stale}) | Outbox: ${report.outboxCount}`);
-  console.log(`- Config: mode=${report.config.mode}, transport=${report.config.transportMode}, ok=${report.config.ok}`);
+  const tok = report.config.tokenThreshold;
+  const tokStr = Number.isFinite(tok) ? (tok % 1000 === 0 ? `${tok / 1000}k` : String(tok)) : 'n/a';
+  console.log(`- Config: mode=${report.config.mode}, transport=${report.config.transportMode}, maxAuto=${report.config.maxAutoCompactions ?? 'n/a'}, threshold=${report.config.percentThreshold ?? 'n/a'}%/${tokStr}, ok=${report.config.ok}`);
   console.log(`- Panics (language_server.log): ${report.panics.protoUtilsPanics} match(es) across ${report.panics.checkedFiles} file(s)`);
   console.log(`- Recent Outcomes (${report.recentOutcomes.length}): ${report.recentOutcomes.length ? report.recentOutcomes.map(o => `${o.cascadeId}:${o.status}`).join(', ') : 'none'}`);
   if (report.warnings.length) {

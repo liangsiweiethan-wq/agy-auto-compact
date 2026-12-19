@@ -11,7 +11,7 @@ import {
   resolveDataDir,
   writeConfigAtomic,
 } from '../../src/shared/config.mjs';
-import { PLUGIN_ID, VERSION } from '../../src/shared/constants.mjs';
+import { DEFAULT_CONFIG, PLUGIN_ID, VERSION } from '../../src/shared/constants.mjs';
 import { acquireSingleInstanceLock } from '../../src/shared/lock.mjs';
 import { createDefaultClock, safeErrorMessage } from '../../src/shared/util.mjs';
 import { createCdpBridge } from '../../src/sidecar/cdp-bridge.mjs';
@@ -172,16 +172,79 @@ export function createSidecarController({
     },
     onHandoffRecommended: (s) => notifyCapReached(lastGoodConfig, s, env),
     onStateChange: pushRendererUpdate,
+    log,
   });
 
+  const refreshConfigIfChanged = ({ force = false, apply = true } = {}) => {
+    const cfgPath = join(dataDir, 'config.json');
+    if (!existsSync(cfgPath)) return { ok: true, config: lastGoodConfig, changed: false, mtimeMs: null };
+    let mtimeMs = lastConfigMtimeMs;
+    try { mtimeMs = statSync(cfgPath).mtimeMs; } catch {}
+    if (!force && mtimeMs === lastConfigMtimeMs) return { ok: true, config: lastGoodConfig, changed: false, mtimeMs };
+    const loaded = loadConfigSafe(cfgPath, lastGoodConfig);
+    if (!loaded.ok) {
+      if (apply) lastConfigMtimeMs = mtimeMs;
+      log('warn', 'Malformed config.json; retaining previous valid config', { error: loaded.error });
+      return { ok: false, error: loaded.error, config: lastGoodConfig, changed: false, mtimeMs };
+    }
+    const changed = JSON.stringify(loaded.config) !== JSON.stringify(lastGoodConfig);
+    if (apply) {
+      const prevPersist = lastGoodConfig.persistOutboxWal;
+      lastConfigMtimeMs = mtimeMs;
+      lastGoodConfig = loaded.config;
+      if (changed) {
+        fsm.setConfig(lastGoodConfig);
+        if (lastGoodConfig.persistOutboxWal !== prevPersist) outboxWal.setPersistOutboxWal(lastGoodConfig.persistOutboxWal);
+        log('info', 'Config hot-reloaded from disk', {
+          mode: lastGoodConfig.mode,
+          maxAutoCompactions: lastGoodConfig.maxAutoCompactions,
+          percentThreshold: lastGoodConfig.percentThreshold,
+          tokenThreshold: lastGoodConfig.tokenThreshold,
+        });
+      }
+    }
+    return { ok: true, config: loaded.config, changed, mtimeMs };
+  };
+
   const updateConfig = (nextPatch) => {
-    const merged = normalizeConfig({ ...lastGoodConfig, ...(nextPatch || {}) });
+    if (!nextPatch || typeof nextPatch !== 'object' || Array.isArray(nextPatch)) {
+      return { ok: false, status: 400, error: 'invalid-config-patch' };
+    }
+    const hasNotif = Object.hasOwn(nextPatch, 'notifications');
+    if (hasNotif) {
+      const n = nextPatch.notifications;
+      if (!n || typeof n !== 'object' || Array.isArray(n) || !Object.values(n).every(v => typeof v === 'boolean')) {
+        return { ok: false, status: 400, error: 'invalid-notifications-patch' };
+      }
+    }
+    const disk = refreshConfigIfChanged({ force: true, apply: false });
+    if (!disk.ok) return { ok: false, status: 409, error: 'config-disk-invalid', detail: disk.error };
+    const base = disk.config;
+    const mergedNotif = hasNotif ? { ...(base.notifications || {}), ...nextPatch.notifications } : base.notifications;
+    const merged = normalizeConfig({ ...base, ...nextPatch, notifications: mergedNotif });
+    const cfgPath = join(dataDir, 'config.json');
+    if (disk.mtimeMs !== null && existsSync(cfgPath)) {
+      try { if (statSync(cfgPath).mtimeMs !== disk.mtimeMs) return { ok: false, status: 409, error: 'config-concurrent-modification' }; } catch {}
+    }
     const saved = writeConfigAtomic(dataDir, merged);
+    const prevPersist = lastGoodConfig.persistOutboxWal;
     lastGoodConfig = saved.config;
     lastConfigMtimeMs = saved.mtimeMs;
+    if (disk.changed) {
+      log('info', 'Config hot-reloaded from disk', {
+        mode: base.mode,
+        maxAutoCompactions: base.maxAutoCompactions,
+        percentThreshold: base.percentThreshold,
+        tokenThreshold: base.tokenThreshold,
+      });
+    }
     fsm.setConfig(lastGoodConfig);
-    outboxWal.setPersistOutboxWal(lastGoodConfig.persistOutboxWal);
-    pushRendererUpdate();
+    if (lastGoodConfig.persistOutboxWal !== prevPersist) outboxWal.setPersistOutboxWal(lastGoodConfig.persistOutboxWal);
+    log('info', 'Config updated via UI', {
+      keys: Object.keys(nextPatch).filter(k => Object.hasOwn(DEFAULT_CONFIG, k)),
+      mode: lastGoodConfig.mode,
+      maxAutoCompactions: lastGoodConfig.maxAutoCompactions,
+    });
     return { ok: true, config: lastGoodConfig };
   };
 
@@ -200,13 +263,14 @@ export function createSidecarController({
     getConfig: () => pickRendererConfig(lastGoodConfig),
     getStateSnapshot: getBridgeStateSnapshot,
     getLsHttpsPort: () => lsClient.getInfo()?.httpsPort ?? null,
+    getLsHttpPort: () => lsClient.getInfo()?.httpPort ?? null,
     clock,
     log,
     onBridgeMessage: async (msg, ctx = {}) => {
       const deferDispatch = Boolean(ctx?.deferDispatch);
       if (msg.type === 'saveConfig') {
         const res = updateConfig(msg.config);
-        return { ok: res.ok, config: pickRendererConfig(res.config) };
+        return res.ok ? { ok: true, config: pickRendererConfig(res.config) } : { ok: false, error: res.error || 'save-failed' };
       }
       if (msg.type === 'typingHeartbeat') return { ok: fsm.snoozeByTyping(msg.cascadeId) };
       if (msg.type === 'preSendSubmit') return fsm.handlePreSendSubmit(msg.cascadeId, msg.snapshot, { deferDispatch });
@@ -214,23 +278,6 @@ export function createSidecarController({
       return { ok: false, error: 'unknown-bridge-type' };
     },
   });
-
-  const refreshConfigIfChanged = () => {
-    const cfgPath = join(dataDir, 'config.json');
-    if (!existsSync(cfgPath)) return;
-    let mtimeMs = lastConfigMtimeMs;
-    try { mtimeMs = statSync(cfgPath).mtimeMs; } catch {}
-    if (mtimeMs === lastConfigMtimeMs) return;
-    lastConfigMtimeMs = mtimeMs;
-    const loaded = loadConfigSafe(cfgPath, lastGoodConfig);
-    if (!loaded.ok) {
-      log('warn', 'Malformed config.json; retaining previous valid config', { error: loaded.error });
-      return;
-    }
-    lastGoodConfig = loaded.config;
-    fsm.setConfig(lastGoodConfig);
-    outboxWal.setPersistOutboxWal(lastGoodConfig.persistOutboxWal);
-  };
 
   async function tick() {
     if (stopped || polling) return;

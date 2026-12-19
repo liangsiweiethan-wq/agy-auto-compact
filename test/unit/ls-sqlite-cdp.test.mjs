@@ -106,6 +106,12 @@ describe('unit: ls-client, sqlite-reader, cdp-client, and cdp-bridge', () => {
     const invalidRes = await extractCascadeConfigForMessage(ls, 'cid-active', -1);
     assert.equal(invalidRes.ok, false);
     assert.equal(invalidRes.cascadeConfig, null);
+
+    // HTTP 500 RPC body is sanitized to http-500 without leaking response body
+    const fakeErrLs = { getCascadeTrajectorySteps: async () => { throw Object.assign(new Error('LS RPC 500: {"secret":"leak"}'), { status: 500 }); } };
+    const errRes = await extractCascadeConfigForMessage(fakeErrLs, 'cid-active', 1);
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.reason, 'http-500');
   });
 
   it('sqlite-reader decodes gen_metadata and CHECKPOINT status 3 vs 5 blobs cleanly', (t) => {
@@ -159,6 +165,12 @@ describe('unit: ls-client, sqlite-reader, cdp-client, and cdp-bridge', () => {
     assert.equal(validateCdpWsUrl('ws://127.0.0.1:9222/devtools/page/p1?token=a', 9222), false);
 
     assert.equal(isHubTarget({ type: 'page', url: 'https://127.0.0.1:8443/c/abc', webSocketDebuggerUrl: ws }, { lsHttpsPort: 8443 }), true);
+    assert.equal(isHubTarget({ type: 'page', url: 'http://127.0.0.1:8080/c/abc', webSocketDebuggerUrl: ws }, { lsHttpsPort: 8443, lsHttpPort: 8080 }), true);
+    assert.equal(isHubTarget({ type: 'page', url: 'http://127.0.0.1:8080/c/abc', webSocketDebuggerUrl: ws }, { lsHttpsPort: 0, lsHttpPort: 8080 }), true);
+    assert.equal(isHubTarget({ type: 'page', url: 'https://127.0.0.1:8080/c/abc', webSocketDebuggerUrl: ws }, { lsHttpsPort: 0, lsHttpPort: 8080 }), false);
+    assert.equal(isHubTarget({ type: 'page', url: 'http://127.0.0.1:8443/c/abc', webSocketDebuggerUrl: ws }, { lsHttpsPort: 8443, lsHttpPort: null }), false);
+    assert.equal(isHubTarget({ type: 'page', url: 'http://127.0.0.1:8080/c/abc', webSocketDebuggerUrl: ws }, { lsHttpPort: -1 }), false);
+    assert.equal(isHubTarget({ type: 'page', url: 'http://127.0.0.1:9999/c/abc', webSocketDebuggerUrl: ws }, { lsHttpsPort: 8443, lsHttpPort: 8080 }), false);
     assert.equal(isHubTarget({ type: 'page', url: 'https://127.0.0.1:9999/c/abc', webSocketDebuggerUrl: ws }, { lsHttpsPort: 8443 }), false);
     assert.equal(isHubTarget({ type: 'page', url: 'https://127.0.0.1:8443/admin', webSocketDebuggerUrl: ws }, { lsHttpsPort: 8443 }), false);
     assert.equal(isHubTarget({ type: 'iframe', url: 'https://127.0.0.1:8443/c/abc', webSocketDebuggerUrl: ws }, { lsHttpsPort: 8443 }), false);
@@ -198,12 +210,14 @@ describe('unit: ls-client, sqlite-reader, cdp-client, and cdp-bridge', () => {
     let activeTargets = [badTarget];
     let capturedNonce = '';
 
+    let fetchedPorts = null;
     const bridge = createCdpBridge({
       clock,
       getLsHttpsPort: () => 8443,
+      getLsHttpPort: () => 8080,
       readPort: () => 9222,
       verifyBrowser: async () => ({ ok: true, browser: 'Electron/34' }),
-      fetchTargets: async () => ({ ok: true, targets: activeTargets, error: '' }),
+      fetchTargets: async (_port, httpsP, httpP) => { fetchedPorts = { httpsP, httpP }; return { ok: true, targets: activeTargets, error: '' }; },
       getConfig: () => ({ mode: 'idle-auto', percentThreshold: 60 }),
       getStateSnapshot: () => ({ sessions: {}, outbox: [] }),
       buildBundle: ({ bridgeNonce }) => {
@@ -277,6 +291,7 @@ describe('unit: ls-client, sqlite-reader, cdp-client, and cdp-bridge', () => {
     activeTargets = [goodTarget];
     await bridge.poll();
     assert.equal(bridge.clientCount, 1);
+    assert.deepEqual(fetchedPorts, { httpsP: 8443, httpP: 8080 });
     const initialNewDocCount = newDocCalls.length;
     const validNonce = capturedNonce;
 

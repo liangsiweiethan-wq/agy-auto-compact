@@ -5,7 +5,7 @@ import {
   clearArmAndGraceFields, clearTimerField, createCompactJob, createSessionRecord,
   enterGraceWaitState, evaluateGraceExpiry, findNextWakePlan, formatSessionFsmView,
   FSM_STATES, hitsThreshold, isActiveCompactingState, isAutoCompactionCapped, isCleanTermination,
-  isGraceEligible, isPostCompactMetricSettled, markQueuedOutboxNeedsManual,
+  isGraceEligible, isPostCompactMetricSettled, logFsmEvent, markQueuedOutboxNeedsManual,
   MAX_RECENT_OUTCOMES, reconcileHandoffFlags, resetGraceWaitToIdle, resetModeOffSessions,
   scheduleCooldownTimer, scheduleTimerField, updateBootAndBusyState,
 } from './fsm-helpers.mjs';
@@ -21,6 +21,7 @@ export function createCompactionFsm({
   onBeforeSettle = null,
   onHandoffRecommended = null,
   onStateChange = null,
+  log = null,
 } = {}) {
   let config = normalizeConfig(initialConfig);
   const sessions = new Map();
@@ -44,6 +45,7 @@ export function createCompactionFsm({
     s.lastOutcome = entry;
     recentOutcomes.unshift(entry);
     if (recentOutcomes.length > MAX_RECENT_OUTCOMES) recentOutcomes.length = MAX_RECENT_OUTCOMES;
+    logFsmEvent(log, (outcome.status === 'failed' || outcome.status === 'timeout') ? 'warn' : 'info', 'Compaction outcome', s.cascadeId, { status: outcome.status, reason: outcome.reason || '', ...(outcome.beforeText ? { before: outcome.beforeText } : {}), ...(outcome.afterText ? { after: outcome.afterText } : {}) });
   };
 
   const markHandoffOnce = (s) => {
@@ -145,6 +147,7 @@ export function createCompactionFsm({
     const snap = s.lastSnapshot;
     const job = createCompactJob(snap, { epoch, trigger, resendAfter, startedAt: clock.now() });
     s.activeJob = job;
+    logFsmEvent(log, 'info', 'Compaction dispatched', s.cascadeId, { trigger, pct: snap?.usedPercent ?? null, tok: snap?.usedTokens ?? null, count: effectiveCompactions(s, snap) });
     notify();
 
     const focusPrompt = resolveEffectiveFocusPrompt(config, focusOverride);
@@ -206,7 +209,7 @@ export function createCompactionFsm({
     onFire: () => void startCompaction(s, { trigger: 'idle-auto' }),
   });
 
-  const enterGraceWait = (s) => enterGraceWaitState(s, clock, config, () => tryFireGrace(s), notify, () => stopped);
+  const enterGraceWait = (s) => { const wasGrace = s.state === FSM_STATES.GRACE_WAIT; enterGraceWaitState(s, clock, config, () => tryFireGrace(s), notify, () => stopped); if (!wasGrace) logFsmEvent(log, 'info', 'Grace countdown started', s.cascadeId, { graceMs: config.idleGraceMs, pct: s.lastSnapshot?.usedPercent ?? null, tok: s.lastSnapshot?.usedTokens ?? null }); };
 
   return {
     get config() { return config; },

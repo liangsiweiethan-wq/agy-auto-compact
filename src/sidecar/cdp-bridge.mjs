@@ -15,9 +15,10 @@ export function createCdpBridge({
   getStateSnapshot,
   onBridgeMessage,
   getLsHttpsPort = () => null,
+  getLsHttpPort = () => null,
   readPort = () => readDevToolsPort(),
   verifyBrowser = port => verifyAntigravityBrowser(port),
-  fetchTargets = (port, lsHttpsPort) => listHubTargets(port, { lsHttpsPort }),
+  fetchTargets = (port, lsHttpsPort, lsHttpPort) => listHubTargets(port, { lsHttpsPort, lsHttpPort }),
   cdpConnect = (wsUrl, opts) => connectCdp(wsUrl, opts),
   clock = createDefaultClock(),
   log = () => {},
@@ -188,7 +189,7 @@ export function createCdpBridge({
       if (!port) return;
       const ver = await verifyBrowser(port);
       if (!ver.ok) return;
-      const listed = await fetchTargets(port, getLsHttpsPort());
+      const listed = await fetchTargets(port, getLsHttpsPort(), getLsHttpPort());
       if (!listed.ok) return;
 
       const now = clock.now();

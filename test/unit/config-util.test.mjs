@@ -18,6 +18,7 @@ import {
   writeConfigAtomic,
 } from '../../src/shared/config.mjs';
 import { runDoctor } from '../../scripts/doctor.mjs';
+import { createSidecarController } from '../../sidecars/auto-compact/main.mjs';
 import { acquireSingleInstanceLock } from '../../src/shared/lock.mjs';
 import {
   computeDirHash,
@@ -317,5 +318,54 @@ describe('unit: config, util, and lock', () => {
 
     assert.equal(report.config.exists, true);
     assert.equal(report.config.mode, 'confirm');
+    assert.equal(report.config.maxAutoCompactions, 2);
+    assert.equal(report.config.percentThreshold, 60);
+    assert.equal(report.config.tokenThreshold, 240_000);
+  });
+
+  it('sidecar updateConfig merges fresh disk edits safely, rejects invalid disk/patches, and logs known keys only', async (t) => {
+    const dataDir = makeTempDir('ac-ctrl-cfg-');
+    const appDataDir = makeTempDir('ac-ctrl-app-');
+    t.after(() => { rmSync(dataDir, { recursive: true, force: true }); rmSync(appDataDir, { recursive: true, force: true }); });
+    writeConfigAtomic(dataDir, { mode: 'idle-auto', maxAutoCompactions: 2, persistOutboxWal: true, notifications: { enabled: true, onWatermark: false } });
+    const walDir = join(dataDir, 'outbox');
+    mkdirSync(walDir, { recursive: true });
+    writeFileSync(join(walDir, 'cid-1.json'), JSON.stringify({ items: [{ clientMessageId: 'm1', originCascadeId: 'cid-1', text: 'keep me', status: 'queued', createdAt: Date.now(), expiresAt: Date.now() + 60_000 }] }), 'utf8');
+    const ctrl = createSidecarController({
+      dataDir, appDataDir,
+      env: { HOME: appDataDir, ANTIGRAVITY_LS_ADDRESS: '', ANTIGRAVITY_CDP_PORT_FILE: join(appDataDir, 'missing') },
+      installManifestPath: '', enableAuxServer: false,
+    });
+    assert.equal(ctrl.acquired, true);
+    t.after(() => ctrl.stop());
+
+    // External disk edit with persistOutboxWal:false overridden by UI patch persistOutboxWal:true must NOT shred WAL
+    writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ mode: 'off', maxAutoCompactions: 0, persistOutboxWal: false, notifications: { enabled: true, onWatermark: true } }), 'utf8');
+    const res = ctrl.updateConfig({ mode: 'confirm', persistOutboxWal: true, notifications: { onMultiCompaction: false }, secretExtraKey: 'ignore' });
+    assert.equal(res.ok, true);
+    assert.equal(res.config.mode, 'confirm');
+    assert.equal(res.config.maxAutoCompactions, 0);
+    assert.equal(res.config.notifications.onWatermark, true);
+    assert.equal(res.config.notifications.onMultiCompaction, false);
+    assert.equal(existsSync(join(walDir, 'cid-1.json')), true, 'must not shred disk WAL before merging UI patch');
+
+    // Reject non-object / invalid notifications patch without resetting notifications
+    assert.equal(ctrl.updateConfig([]).ok, false);
+    assert.equal(ctrl.updateConfig({ notifications: null }).ok, false);
+    assert.equal(ctrl.updateConfig({ notifications: { enabled: 'false' } }).ok, false);
+    assert.equal(ctrl.getStateSnapshot().config.notifications.onMultiCompaction, false);
+
+    // Reject save when disk config.json is malformed instead of overwriting user edit
+    writeFileSync(join(dataDir, 'config.json'), '{broken json', 'utf8');
+    const badDisk = ctrl.updateConfig({ mode: 'idle-auto' });
+    assert.equal(badDisk.ok, false);
+    assert.equal(badDisk.status, 409);
+    assert.equal(badDisk.error, 'config-disk-invalid');
+    assert.equal(readFileSync(join(dataDir, 'config.json'), 'utf8'), '{broken json');
+
+    const logText = readFileSync(join(dataDir, 'auto-compact.log'), 'utf8');
+    assert.ok(logText.includes('Config hot-reloaded from disk'));
+    assert.ok(logText.includes('Config updated via UI'));
+    assert.equal(logText.includes('secretExtraKey'), false);
   });
 });

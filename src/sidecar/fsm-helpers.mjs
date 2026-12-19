@@ -312,6 +312,27 @@ export function createCompactJob(snap, { epoch, trigger, resendAfter, startedAt 
   };
 }
 
+const SAFE_LOG_REASON_RE = /^[a-z0-9][a-z0-9_.:-]{0,79}$/i;
+
+export function sanitizeLogReason(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (SAFE_LOG_REASON_RE.test(s)) return s;
+  const rpc = s.match(/LS RPC (\d{3})\b/i);
+  if (rpc) return `ls-rpc-${rpc[1]}`;
+  const http = s.match(/\bhttp[- ](\d{3})\b/i);
+  if (http) return `http-${http[1]}`;
+  return 'error-redacted';
+}
+
+export function logFsmEvent(log, level, msg, cascadeId, extra = null) {
+  if (typeof log !== 'function') return;
+  try {
+    const clean = extra && Object.hasOwn(extra, 'reason') ? { ...extra, reason: sanitizeLogReason(extra.reason) } : (extra || {});
+    log(level, msg, { cid: String(cascadeId || '').slice(0, 8), ...clean });
+  } catch {}
+}
+
 export function canTriggerIdleAuto(s, snap, prevStatus, config, now) {
   const transitionedToIdle = prevStatus === 'busy' && snap.status === 'idle';
   const armedPendingCap = s.state === FSM_STATES.ARMED && !s.pendingConfirm && (!s.armedTrigger || s.armedTrigger === 'idle-auto') && snap.status === 'idle';

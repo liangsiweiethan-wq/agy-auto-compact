@@ -370,4 +370,29 @@ describe('unit: compaction FSM safepoint invariants', () => {
     await clock.advanceAsync(1_000);
     assert.deepEqual(dispatches, ['cid-a', 'cid-b']);
   });
+
+  it('logs grace entry once, sanitizes RPC error reasons, and tolerates throwing log callbacks', async (t) => {
+    const clock = createFakeClock(6_000_000);
+    const logs = [];
+    let shouldFail = false;
+    const fsm = createCompactionFsm({
+      config: { mode: 'idle-auto', idleGraceMs: 1_000, idleSettleMs: 100, maxAutoCompactions: 2 },
+      clock,
+      log: (level, msg, extra) => { logs.push({ level, msg, extra }); if (extra?.cid === 'cid-thrw') throw new Error('log-boom'); },
+      onDispatchCompact: async () => (shouldFail ? { ok: false, reason: 'LS RPC 500: {"sig":"secret-tok"}' } : { ok: true, checkpointConfirmed: true }),
+      onBeforeSettle: async cid => fsm.onTelemetrySnapshot(makeSnap(cid, { status: 'idle', usedPercent: 20, usedTokens: 100_000, latestCheckpoint: { stepIndex: 11 } })),
+    });
+    t.after(() => fsm.stop());
+    fsm.onTelemetrySnapshot(makeSnap('cid-log-1234', { status: 'busy' }));
+    fsm.onTelemetrySnapshot(makeSnap('cid-log-1234', { status: 'idle', lastModifiedTimeMs: clock.now() }));
+    fsm.snoozeByTyping('cid-log-1234');
+    await clock.advanceAsync(1_200);
+    shouldFail = true;
+    await fsm.triggerManualCompact('cid-thrw-99');
+    assert.equal(logs.filter(l => l.msg === 'Grace countdown started').length, 1);
+    assert.equal(logs.some(l => l.msg === 'Compaction dispatched' && l.extra.cid === 'cid-log-'), true);
+    assert.equal(logs.some(l => l.msg === 'Compaction outcome' && l.extra.status === 'dropped'), true);
+    assert.equal(logs.some(l => l.msg === 'Compaction outcome' && l.extra.reason === 'ls-rpc-500'), true);
+    assert.equal(JSON.stringify(logs).includes('secret-tok'), false);
+  });
 });

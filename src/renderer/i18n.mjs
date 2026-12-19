@@ -5,7 +5,7 @@ const D = {
 };
 const mkD = s => Object.fromEntries(s.split('|').map((v, i) => [KS[i], v]));
 const L = { zh: mkD(D.zh), en: mkD(D.en) };
-export const G = globalThis, isF = Number.isFinite, isA = Array.isArray, rd = Math.round, JP = s => JSON.parse(s), JS = v => JSON.stringify(v), sT = (f, m) => G.setTimeout(f, m), cT = id => G.clearTimeout(id), isBusy = f => /^(COMPACTING|DISPATCHING|SETTLING)$/.test(f), slp = ms => new Promise(r => sT(r, ms)), lx = e => e?.__lexicalEditor, CH = 'children', RE = 'readError', TC = 'textContent', HB = 'handoffBrief', CMI = 'clientMessageId', CI = 'cascadeId', FP = 'focusPreset', FM = 'focusPrompt';
+export const G = globalThis, isF = Number.isFinite, isA = Array.isArray, isO = x => !!(x && typeof x === 'object'), isS = x => typeof x === 'string', rd = Math.round, JP = s => JSON.parse(s), JS = v => JSON.stringify(v), sT = (f, m) => G.setTimeout(f, m), cT = id => G.clearTimeout(id), isBusy = f => /^(COMPACTING|DISPATCHING|SETTLING)$/.test(f), slp = ms => new Promise(r => sT(r, ms)), lx = e => e?.__lexicalEditor, CH = 'children', RE = 'readError', TC = 'textContent', HB = 'handoffBrief', CMI = 'clientMessageId', CI = 'cascadeId', FP = 'focusPreset', FM = 'focusPrompt';
 export const qS = (e, s) => e?.querySelector?.(s), qA = (e, s) => [...(e?.querySelectorAll?.(s) || [])];
 const dLoc = (o = '') => (String(o && o !== 'auto' ? o : (G.document?.documentElement?.lang || G.navigator?.language || 'en')).trim().toLowerCase().startsWith('zh') ? 'zh' : 'en');
 const getS = (l = dLoc()) => (l === 'zh' ? L.zh : L.en);
@@ -16,7 +16,7 @@ export function tr(loc, k, v) {
   return o;
 }
 function fPill(u) {
-  if (!u || typeof u !== 'object') return '--';
+  if (!isO(u)) return '--';
   const tk = u.usedTokens, mx = u.maxTokens, ht = isF(tk) && tk >= 0, hm = isF(mx) && mx > 0, pct = isF(u.usedPercent) ? +u.usedPercent : (ht && hm ? (tk / mx) * 100 : null), p = [];
   if (pct !== null && isF(pct)) p.push(`${rd(pct * 10) / 10}%`);
   if (ht && hm) p.push(`${rd(tk / 1000)}k/${rd(mx / 1000)}k`);

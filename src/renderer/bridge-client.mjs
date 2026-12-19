@@ -1,4 +1,4 @@
-import { CI, CMI, cT, dLoc, FM, FP, G, HB, isA, isBusy, isF, JS, lx, RE, slp, sT, tr } from './i18n.mjs';
+import { CI, CMI, cT, dLoc, FM, FP, G, HB, isA, isBusy, isF, isO, isS, JS, lx, RE, slp, sT, tr } from './i18n.mjs';
 import { cCA, fail, hC, M_BM, M_SC } from './composer-adapter.mjs';
 import { mkUi } from './pill-ui.mjs';
 
@@ -84,7 +84,7 @@ export function initRendererRuntime({ config = {}, meta = {}, bridgeNonce = '', 
         const r = tx('action', { [CI]: cid, action, payload: body });
         if (cpH) ack(r, { type: action, copy: 1 });
       },
-      onSaveConfig(patch) { cfg = { ...cfg, ...patch }; pl.render(); ack(tx('saveConfig', { config: cfg }), { type: 'saveConfig' }); },
+      onSaveConfig(p) { cfg = { ...cfg, ...p }; pl.render(); ack(tx('saveConfig', { config: p }), { type: 'saveConfig' }); },
       onOpenAuxPane() { if (win?.sidecar?.ui?.toggleAuxPane) win.sidecar.ui.toggleAuxPane({ open: !0 }); else tx('action', { [CI]: cc(), action: 'openAuxPane' }); },
     });
   ca.attach(); pl.mount();
@@ -95,8 +95,8 @@ export function initRendererRuntime({ config = {}, meta = {}, bridgeNonce = '', 
       ...mo, get config() { return { ...cfg }; },
       getActiveCascadeId: cc, getTabOverrides: cid => (!cid || cc() === cid) ? pl.getConfirm() : null,
       applyState(p = {}) {
-        if (dead || !p || typeof p !== 'object') return { ...cfg };
-        if (typeof p.bridgeNonce === 'string' && p.bridgeNonce) cn = p.bridgeNonce;
+        if (dead || !isO(p)) return { ...cfg };
+        if (isS(p.bridgeNonce) && p.bridgeNonce) cn = p.bridgeNonce;
         if (p.config) cfg = { ...cfg, ...p.config };
         if (p.sessions) st.sessions = p.sessions;
         if (isA(p.outbox)) st.outbox = p.outbox;

@@ -51,7 +51,7 @@
   if (!rootEl) return;
 
   let state = { config: {}, sessions: [], outbox: [], recentOutcomes: [] };
-  let doctorReport = null, handoffText = '', langOverride = '', manualToken = '', needsAuth = false, saveNote = '', saveTimer = null, lastLang = '', cfgInit = false;
+  let doctorReport = null, handoffText = '', langOverride = '', manualToken = '', needsAuth = false, saveNote = '', saveTimer = null, pendingPatch = null, inFlightPatch = null, saveInFlight = false, cfgMutationSeq = 0, lastLang = '', cfgInit = false;
   const hdrEl = document.createElement('div'), authEl = document.createElement('div'), sessEl = document.createElement('div');
   const obEl = document.createElement('div'), cfgEl = document.createElement('div'), telEl = document.createElement('div');
   rootEl.replaceChildren(hdrEl, authEl, sessEl, obEl, cfgEl, telEl);
@@ -90,8 +90,13 @@
   async function apiFetch(path, opts = {}) {
     const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
     if (manualToken) headers['X-Sidecar-Token'] = manualToken;
-    const init = { method: opts.method || 'GET', headers, ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}) };
-    const res = typeof window.sidecar?.fetch === 'function' ? await window.sidecar.fetch(path, init) : await fetch(path, init);
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+    const init = { method: opts.method || 'GET', headers, ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}), ...(ac ? { signal: ac.signal } : {}) };
+    const reqP = typeof window.sidecar?.fetch === 'function' ? window.sidecar.fetch(path, init) : fetch(path, init);
+    const res = await new Promise((resolve, reject) => {
+      const toId = setTimeout(() => { try { ac?.abort(); } catch {} reject(new Error('timeout')); }, opts.timeoutMs || 10000);
+      Promise.resolve(reqP).then(v => { clearTimeout(toId); resolve(v); }, e => { clearTimeout(toId); reject(e); });
+    });
     const status = typeof res?.status === 'number' ? res.status : (res?.ok === false ? 500 : 200);
     const httpOk = res?.ok !== undefined ? Boolean(res.ok) : (status >= 200 && status < 300);
     let data = {};
@@ -104,10 +109,28 @@
     return data;
   }
 
+  const mergeCfg = (base, patch) => {
+    const b = base || {}, p = patch || {};
+    return { ...b, ...p, ...(p.notifications ? { notifications: { ...(b.notifications || {}), ...p.notifications } } : {}) };
+  };
+  const setSaveNote = (msg) => {
+    saveNote = msg;
+    const elS = rootEl.querySelector('[data-testid="agy-ac-save-status"]');
+    if (elS) elS.textContent = saveNote;
+  };
+
   async function refreshState() {
+    const seq = cfgMutationSeq;
     try {
       const next = await apiFetch('/api/state');
-      if (next && typeof next === 'object') { const pending = saveTimer ? state.config : null; state = next; if (pending) state.config = pending; }
+      if (next && typeof next === 'object') {
+        if (cfgMutationSeq !== seq) next.config = state.config;
+        else {
+          if (inFlightPatch) next.config = mergeCfg(next.config, inFlightPatch);
+          if (pendingPatch) next.config = mergeCfg(next.config, pendingPatch);
+        }
+        state = next;
+      }
       const hot = asArr(state.sessions).find(s => s.handoffBrief);
       if (hot?.handoffBrief && !handoffText) handoffText = hot.handoffBrief;
       render();
@@ -123,21 +146,51 @@
     } catch { return { ok: false }; }
   }
 
+  function cancelPendingKey(key) {
+    if (!pendingPatch || !Object.hasOwn(pendingPatch, key)) return;
+    delete pendingPatch[key];
+    if (!Object.keys(pendingPatch).length) {
+      pendingPatch = null;
+      if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+      if (!saveInFlight) setSaveNote('');
+    }
+  }
+
+  async function flushSaves() {
+    if (saveInFlight) return;
+    saveInFlight = true;
+    try {
+      while (!saveTimer && pendingPatch && Object.keys(pendingPatch).length) {
+        const body = pendingPatch;
+        pendingPatch = null;
+        inFlightPatch = body;
+        const seq = cfgMutationSeq;
+        try {
+          const res = await apiFetch('/api/config', { method: 'POST', body });
+          if (!res || res.ok === false) throw new Error(res?.error || 'save-failed');
+          inFlightPatch = null;
+          if (res.config) state.config = pendingPatch ? mergeCfg(res.config, pendingPatch) : res.config;
+          if (!pendingPatch && !saveTimer && cfgMutationSeq === seq) setSaveNote(t('saved'));
+        } catch {
+          inFlightPatch = null;
+          setSaveNote(t('saveErr'));
+          if (!pendingPatch || saveTimer) break;
+        }
+      }
+    } finally {
+      saveInFlight = false;
+      if (pendingPatch && !saveTimer) void flushSaves();
+      else if (!pendingPatch && !saveTimer && !cfgEl.contains(document.activeElement)) render();
+    }
+  }
+
   function scheduleSave(patch) {
-    state.config = { ...(state.config || {}), ...patch };
-    saveNote = t('saving');
-    const lbl = rootEl.querySelector('[data-testid="agy-ac-save-status"]'); if (lbl) lbl.textContent = saveNote;
+    cfgMutationSeq += 1;
+    pendingPatch = mergeCfg(pendingPatch, patch);
+    state.config = mergeCfg(state.config, patch);
+    setSaveNote(t('saving'));
     if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(async () => {
-      saveTimer = null;
-      try {
-        const res = await apiFetch('/api/config', { method: 'POST', body: state.config });
-        if (!res || res.ok === false) throw new Error(res?.error || 'save-failed');
-        if (res.config) state.config = res.config;
-        saveNote = t('saved');
-      } catch { saveNote = t('saveErr'); }
-      const elS = rootEl.querySelector('[data-testid="agy-ac-save-status"]'); if (elS) elS.textContent = saveNote;
-    }, 350);
+    saveTimer = setTimeout(() => { saveTimer = null; void flushSaves(); }, 350);
   }
 
   function renderHeader() {
@@ -223,13 +276,22 @@
     card.append(head);
     const grid = el('div', 'agy-ac-grid'), mkField = (l, n) => { const f = el('label', 'agy-ac-field'); f.append(el('span', 'agy-ac-muted', l), n); return f; };
     const mkSel = (opts, val, tid, fn, fnL = x => x) => { const s = el('select', 'agy-ac-in', '', { 'data-testid': 'agy-ac-cfg-' + tid }); for (const o of opts) { const [v, lbl] = Array.isArray(o) ? [o[0], t(o[1])] : [o, fnL(o)], op = el('option', '', lbl, { value: v }); op.selected = val === v; s.append(op); } s.addEventListener('change', () => fn(s.value)); return s; };
-    const mkNum = (val, at, tid, fn) => { const i = el('input', 'agy-ac-in', '', { type: 'number', ...at, ...(tid ? { 'data-testid': 'agy-ac-cfg-' + tid } : {}) }); i.value = String(val); i.addEventListener('input', () => fn(i.value.trim() === '' ? NaN : Number(i.value))); return i; };
+    const mkNum = (val, at, tid, key, min, max) => {
+      const i = el('input', 'agy-ac-in', '', { type: 'number', ...at, ...(tid ? { 'data-testid': 'agy-ac-cfg-' + tid } : {}) });
+      i.value = String(val);
+      i.addEventListener('input', () => {
+        const raw = i.value.trim(), v = raw === '' ? NaN : Number(raw);
+        if (raw !== '' && Number.isInteger(v) && v >= min && v <= max) scheduleSave({ [key]: v });
+        else cancelPendingKey(key);
+      });
+      return i;
+    };
     const mkChk = (lbl, val, fn) => { const l = el('label', 'agy-ac-check'), c = el('input', '', '', { type: 'checkbox' }); c.checked = Boolean(val); c.addEventListener('change', () => fn(c.checked)); l.append(c, el('span', '', lbl)); return l; };
 
     grid.append(
       mkField(t('mode'), mkSel(MODES, cfg.mode || 'idle-auto', 'mode', v => scheduleSave({ mode: v }))),
-      mkField(t('pctThreshold'), mkNum(cfg.percentThreshold ?? 60, { min: '10', max: '95' }, 'pct', v => scheduleSave({ percentThreshold: v || 60 }))),
-      mkField(t('tokThreshold'), mkNum(cfg.tokenThreshold ?? 240000, { min: '10000', max: '2000000', step: '1000' }, 'tok', v => scheduleSave({ tokenThreshold: v || 240000 }))),
+      mkField(t('pctThreshold'), mkNum(cfg.percentThreshold ?? 60, { min: '10', max: '95' }, 'pct', 'percentThreshold', 10, 95)),
+      mkField(t('tokThreshold'), mkNum(cfg.tokenThreshold ?? 240000, { min: '10000', max: '2000000', step: '1000' }, 'tok', 'tokenThreshold', 10000, 2000000)),
       mkField(t('focusPreset'), mkSel(PRESETS, cfg.focusPreset || 'none', 'preset', v => scheduleSave({ focusPreset: v }), k => t('pre_' + k))),
     );
     card.append(grid);
@@ -237,7 +299,7 @@
     fpIn.value = cfg.focusPrompt || ''; fpIn.addEventListener('input', () => scheduleSave({ focusPrompt: fpIn.value }));
     card.append(mkField(t('focusPrompt'), fpIn));
 
-    const notifs = cfg.notifications || {}, saveN = (k, v) => scheduleSave({ notifications: { ...(state.config?.notifications || {}), [k]: v } });
+    const notifs = cfg.notifications || {}, saveN = (k, v) => scheduleSave({ notifications: { [k]: v } });
     const notifRow = el('div', 'agy-ac-acts');
     notifRow.append(
       mkChk(t('notifyAuto'), notifs.enabled ?? true, v => saveN('enabled', v)),
@@ -251,8 +313,8 @@
     det.append(el('summary', '', t('advanced')));
     advGrid.style.marginTop = '8px'; advChks.style.marginTop = '8px';
     advGrid.append(
-      mkField(t('idleGraceMs'), mkNum(cfg.idleGraceMs ?? 15000, { min: '3000', max: '120000', step: '1000' }, '', v => scheduleSave({ idleGraceMs: v || 15000 }))),
-      mkField(t('maxAuto'), mkNum(cfg.maxAutoCompactions ?? 2, { min: '0', max: '10' }, '', v => scheduleSave({ maxAutoCompactions: Number.isFinite(v) ? v : 2 }))),
+      mkField(t('idleGraceMs'), mkNum(cfg.idleGraceMs ?? 15000, { min: '1000', max: '120000', step: '1000' }, 'grace', 'idleGraceMs', 1000, 120000)),
+      mkField(t('maxAuto'), mkNum(cfg.maxAutoCompactions ?? 2, { min: '0', max: '10' }, 'max-auto', 'maxAutoCompactions', 0, 10)),
       mkField(t('transportMode'), mkSel(TRANSPORTS, cfg.transportMode || 'auto', 'transport', v => scheduleSave({ transportMode: v }))),
     );
     advChks.append(mkChk(t('autoResend'), cfg.autoResend ?? false, v => scheduleSave({ autoResend: v })), mkChk(t('persistWal'), cfg.persistOutboxWal ?? true, v => scheduleSave({ persistOutboxWal: v })));
@@ -283,7 +345,7 @@
     if (needsAuth) authEl.replaceChildren(renderAuthCard()); else authEl.replaceChildren();
     sessEl.replaceChildren(renderSessionsCard());
     obEl.replaceChildren(renderOutboxCard());
-    if (forceCfg || !cfgInit || lastLang !== curLang || (!cfgEl.contains(document.activeElement) && !saveTimer)) {
+    if (forceCfg || !cfgInit || lastLang !== curLang || (!cfgEl.contains(document.activeElement) && !saveTimer && !saveInFlight && !pendingPatch)) {
       const wasOpen = Boolean(cfgEl.querySelector('details.agy-ac-adv')?.open);
       cfgEl.replaceChildren(renderSettingsCard());
       const det = cfgEl.querySelector('details.agy-ac-adv'); if (det && wasOpen) det.open = true;

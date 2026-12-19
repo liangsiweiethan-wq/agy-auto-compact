@@ -135,7 +135,7 @@ export function validateCdpWsUrl(wsUrl, expectedPort, { allowBrowserEndpoint = f
   return parsed.pathname.startsWith('/devtools/page/');
 }
 
-export function isHubTarget(target, { lsHttpsPort = null } = {}) {
+export function isHubTarget(target, { lsHttpsPort = null, lsHttpPort = null, lsPorts = null } = {}) {
   if (!target || target.type !== 'page' || typeof target.webSocketDebuggerUrl !== 'string') return false;
   const rawUrl = String(target.url || '');
   if (!isLoopbackUrl(rawUrl, { protocols: ['http:', 'https:'] })) return false;
@@ -145,9 +145,19 @@ export function isHubTarget(target, { lsHttpsPort = null } = {}) {
   } catch {
     return false;
   }
-  if (Number.isInteger(lsHttpsPort) && lsHttpsPort > 0) {
+  const isValidPort = p => Number.isInteger(p) && p > 0 && p <= 65535;
+  const hasPortConstraint =
+    (lsHttpsPort !== null && lsHttpsPort !== undefined) ||
+    (lsHttpPort !== null && lsHttpPort !== undefined) ||
+    (Array.isArray(lsPorts) && lsPorts.length > 0);
+  if (hasPortConstraint) {
     const targetPort = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80);
-    if (targetPort !== lsHttpsPort) return false;
+    const genericPorts = Array.isArray(lsPorts) ? lsPorts.filter(isValidPort) : [];
+    const matched =
+      (parsed.protocol === 'https:' && isValidPort(lsHttpsPort) && targetPort === lsHttpsPort) ||
+      (parsed.protocol === 'http:' && isValidPort(lsHttpPort) && targetPort === lsHttpPort) ||
+      genericPorts.includes(targetPort);
+    if (!matched) return false;
   }
   const p = parsed.pathname;
   return p === '/' || p.startsWith('/c/') || p === '/workspace' || p.startsWith('/workspace/') || p === '/workbench' || p.startsWith('/workbench/');
@@ -184,7 +194,7 @@ export async function verifyAntigravityBrowser(port, { fetchImpl = null, timeout
   }
 }
 
-export async function listHubTargets(port, { fetchImpl = null, timeoutMs = 2500, lsHttpsPort = null } = {}) {
+export async function listHubTargets(port, { fetchImpl = null, timeoutMs = 2500, lsHttpsPort = null, lsHttpPort = null, lsPorts = null } = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return { ok: false, targets: [], error: 'invalid-port' };
   }
@@ -201,7 +211,7 @@ export async function listHubTargets(port, { fetchImpl = null, timeoutMs = 2500,
       list = await loopbackHttpGetJson(port, '/json', timeoutMs);
     }
     if (!Array.isArray(list)) return { ok: false, targets: [], error: 'invalid-targets-json' };
-    const targets = list.filter(t => isHubTarget(t, { lsHttpsPort }) && validateCdpWsUrl(t.webSocketDebuggerUrl, port));
+    const targets = list.filter(t => isHubTarget(t, { lsHttpsPort, lsHttpPort, lsPorts }) && validateCdpWsUrl(t.webSocketDebuggerUrl, port));
     return { ok: true, targets, error: '' };
   } catch (err) {
     return { ok: false, targets: [], error: String(err?.message || err) };

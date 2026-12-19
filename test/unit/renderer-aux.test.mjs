@@ -331,4 +331,34 @@ describe('unit: renderer bundle & aux-server', () => {
     assert.equal(doc.querySelector('[data-role="status"]'), null);
     sandbox.__agyAutoCompact.dispose();
   });
+
+  it('pill settings save posts only edited valid fields without clobbering unedited settings', () => {
+    const { sandbox, doc, bridgeCalls } = createVmEnv({ mode: 'idle-auto' });
+    sandbox.__agyAutoCompact.applyState({ config: { maxAutoCompactions: 0, idleGraceMs: 5000 } });
+    doc.querySelector('[data-testid="agy-ac-gear"]').dispatchEvent(new FakeEvent('click'));
+    const saveBtn = doc.querySelector('[data-testid="agy-ac-save-btn"]');
+    const pctIn = doc.querySelector('[data-testid="agy-ac-percent-input"]');
+    assert.ok(saveBtn && pctIn);
+
+    // No edits -> sends nothing
+    saveBtn.dispatchEvent(new FakeEvent('click'));
+    assert.equal(bridgeCalls.filter(m => m.type === 'saveConfig').length, 0);
+
+    // Blank / non-integer invalid input -> sends nothing (no default fallback)
+    pctIn.value = ''; pctIn.dispatchEvent(new FakeEvent('input'));
+    pctIn.value = '75.5'; pctIn.dispatchEvent(new FakeEvent('input'));
+    saveBtn.dispatchEvent(new FakeEvent('click'));
+    assert.equal(bridgeCalls.filter(m => m.type === 'saveConfig').length, 0);
+
+    // Editing only percentThreshold posts strictly { percentThreshold: 75 }
+    pctIn.value = '75'; pctIn.dispatchEvent(new FakeEvent('input'));
+    saveBtn.dispatchEvent(new FakeEvent('click'));
+    const saveMsg = bridgeCalls.find(m => m.type === 'saveConfig');
+    assert.ok(saveMsg);
+    assert.deepEqual(saveMsg.config, { percentThreshold: 75 });
+    assert.equal(sandbox.__agyAutoCompact.onBridgeAck(saveMsg.requestId, { ok: true }), true);
+    assert.equal(sandbox.__agyAutoCompact.config.maxAutoCompactions, 0);
+    assert.equal(sandbox.__agyAutoCompact.config.idleGraceMs, 5000);
+    sandbox.__agyAutoCompact.dispose();
+  });
 });

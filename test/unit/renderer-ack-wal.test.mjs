@@ -343,4 +343,54 @@ describe('unit: renderer ack window, strict matching, CDP WAL overwrite, and app
     assert.equal(await triggerSave('pre-send-auto'), 'Save failed');
     assert.equal(await triggerSave('confirm'), 'Saved');
   });
+
+  it('app.js posts sparse patches, cancels invalid/float prefix edits, and serializes concurrent saves', async () => {
+    const clock = createFakeClock(4_000_000);
+    const doc = new FakeDocument();
+    const root = doc.createElement('div'); root.id = 'agy-ac-app'; doc.body.appendChild(root);
+    const posted = []; const pendingPosts = [];
+    const sandbox = {
+      document: doc, location: { search: '' }, navigator: { language: 'en-US', clipboard: { writeText: async () => {} } },
+      URLSearchParams, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
+      setInterval: clock.setInterval, clearInterval: clock.clearInterval, Date: { now: () => clock.now() },
+      fetch: (url, init = {}) => {
+        if (init.method === 'POST' && url === '/api/config') {
+          const body = JSON.parse(init.body); posted.push(body);
+          return new Promise(resolve => pendingPosts.push({ body, resolve }));
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ config: { mode: 'idle-auto', maxAutoCompactions: 0, percentThreshold: 60 }, sessions: [], outbox: [] }) });
+      }, console,
+    };
+    sandbox.window = sandbox; sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(readFileSync(APP_JS_PATH, 'utf8'), sandbox, { filename: 'app.js' });
+    await clock.flushMicrotasks();
+
+    // Prefix-commit cancellation ('1' -> '' and '0.4') never posts invalid/default values
+    const maxIn = doc.querySelector('[data-testid="agy-ac-cfg-max-auto"]');
+    maxIn.value = '1'; maxIn.dispatchEvent(new FakeEvent('input'));
+    maxIn.value = ''; maxIn.dispatchEvent(new FakeEvent('input'));
+    maxIn.value = '0.4'; maxIn.dispatchEvent(new FakeEvent('input'));
+    await clock.advanceAsync(400);
+    assert.equal(posted.length, 0);
+
+    // Serialized overlapping saves: POST #2 waits for POST #1, failure keeps Save failed
+    const modeSel = doc.querySelector('[data-testid="agy-ac-cfg-mode"]');
+    modeSel.value = 'confirm'; modeSel.dispatchEvent(new FakeEvent('change'));
+    await clock.advanceAsync(360);
+    assert.equal(pendingPosts.length, 1);
+    assert.deepEqual(posted[0], { mode: 'confirm' });
+
+    maxIn.value = '0'; maxIn.dispatchEvent(new FakeEvent('input'));
+    await clock.advanceAsync(360);
+    assert.equal(pendingPosts.length, 1, 'POST #2 must wait until POST #1 finishes');
+
+    pendingPosts[0].resolve({ ok: true, status: 200, json: async () => ({ ok: true, config: { mode: 'confirm', maxAutoCompactions: 0 } }) });
+    await clock.flushMicrotasks(12);
+    assert.equal(pendingPosts.length, 2);
+    assert.deepEqual(posted[1], { maxAutoCompactions: 0 });
+    pendingPosts[1].resolve({ ok: false, status: 500, json: async () => ({ ok: false, error: 'boom' }) });
+    await clock.flushMicrotasks(12);
+    assert.equal(doc.querySelector('[data-testid="agy-ac-save-status"]').textContent, 'Save failed');
+  });
 });

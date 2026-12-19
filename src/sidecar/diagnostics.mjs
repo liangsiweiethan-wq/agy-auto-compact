@@ -169,7 +169,7 @@ export async function buildDoctorReport({
 
   const port = readDevToolsPort(resolveDevToolsPortFile({ env }));
   const ver = port ? await verifyAntigravityBrowser(port) : { ok: false, reason: 'no-devtools-port' };
-  const listed = ver.ok ? await listHubTargets(port, { lsHttpsPort: lsInfo?.httpsPort ?? null }) : { ok: false, targets: [] };
+  const listed = ver.ok ? await listHubTargets(port, { lsHttpsPort: lsInfo?.httpsPort ?? null, lsHttpPort: lsInfo?.httpPort ?? null }) : { ok: false, targets: [] };
   const cdpReady = Boolean(ver.ok && listed.ok && (listed.targets?.length || 0) > 0);
 
   const mode = cfgState.config.transportMode;
@@ -190,6 +190,9 @@ export async function buildDoctorReport({
       error: cfgState.error,
       mode: cfgState.config.mode,
       transportMode: cfgState.config.transportMode,
+      maxAutoCompactions: cfgState.config.maxAutoCompactions,
+      percentThreshold: cfgState.config.percentThreshold,
+      tokenThreshold: cfgState.config.tokenThreshold,
       warnings,
     },
     lock: readLockSummary(dataDir),
@@ -247,7 +250,7 @@ export async function runProbe({
       recentOutcomes: diag.recentOutcomes.slice(0, 5),
     };
   }
-  const listed = await listHubTargets(port, { lsHttpsPort: lsInfo?.httpsPort ?? null });
+  const listed = await listHubTargets(port, { lsHttpsPort: lsInfo?.httpsPort ?? null, lsHttpPort: lsInfo?.httpPort ?? null });
   if (!listed.ok || !listed.targets.length) {
     return {
       ok: Boolean(lsInfo),
@@ -318,7 +321,7 @@ export async function runDisposeAll({ env = process.env, appDataDir = resolveApp
   const ver = await verifyAntigravityBrowser(port);
   if (!ver.ok) return { ok: false, disposed: 0, failed: 0, reason: safeErrorMessage(ver.reason) };
   const lsInfo = discoverLanguageServer({ env, appDataDir });
-  const listed = await listHubTargets(port, { lsHttpsPort: lsInfo?.httpsPort ?? null });
+  const listed = await listHubTargets(port, { lsHttpsPort: lsInfo?.httpsPort ?? null, lsHttpPort: lsInfo?.httpPort ?? null });
   if (!listed.ok) return { ok: false, disposed: 0, failed: 0, reason: safeErrorMessage(listed.error) };
 
   let disposed = 0;

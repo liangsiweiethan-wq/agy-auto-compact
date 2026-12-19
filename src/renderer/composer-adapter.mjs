@@ -1,4 +1,4 @@
-import { CH, CI, CMI, G, isA, isF, JP, JS, lx, qA, qS, RE, slp, TC } from './i18n.mjs';
+import { CH, CI, CMI, G, isA, isF, isO, isS, JP, JS, lx, qA, qS, RE, slp, TC } from './i18n.mjs';
 
 const SSEL = '[data-testid="send-button"],button[aria-label="Send message"],button[aria-label="发送消息"],button[aria-label="傳送訊息"],button[type="submit"]',
   SL_RE = /^(?:\[[^\]]+\]\(slashCommand;[^)]+\)|\/[a-zA-Z][\w-]*(?:\s|$))/, SH_RE = /^(?:(?:ok|okay|yes|y|yep|yeah|sure|go|go ahead|continue|proceed|done|lgtm|confirm|thx|thanks)[!.。！~～]*|[\u4e00-\u9fff]{1,4}[!.。！~～]*)$/i,
@@ -13,18 +13,18 @@ const SUP = new Set(['root', PG, 'text', 'linebreak', 'tab', GT, M_SC, M_BM]),
   ga = (e, k) => e?.getAttribute?.(k) || '', tid = e => ga(e, 'data-testid'), rmZ = s => String(s || '').replace(/\u200B/g, ''),
   lxS = e => lx(e)?.getEditorState?.(), toJ = e => lxS(e)?.toJSON?.(), nm = le => le?._pendingEditorState?._nodeMap || le?.getEditorState?.()?._nodeMap, cls = (le, k) => le?._nodes?.get?.(k)?.klass,
   evT = (el, ps, on, cp = !0) => { for (const [k, f] of ps) el?.[on ? 'addEventListener' : 'removeEventListener']?.(k, f, cp); },
-  asJ = x => (typeof x === 'string' ? JP(x) : x), mkM = (s, i = [], e = !1) => ({ supported: s, items: i, [RE]: e }),
+  asJ = x => (isS(x) ? JP(x) : x), mkM = (s, i = [], e = !1) => ({ supported: s, items: i, [RE]: e }),
   rC = (l = G.location) => (RE_C.exec(l?.pathname || '') || RE_C.exec(l?.hash || ''))?.[1] || '',
-  sF = (r, m = 500) => (typeof r === 'string' ? r.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, m) : ''),
+  sF = (r, m = 500) => (isS(r) ? r.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, m) : ''),
   isSl = r => SL_RE.test(rmZ(r).trim()), isSh = (r, { hasMediaOrMentions: m = 0 } = {}) => { const s = rmZ(r).trim(); return !m && !!s && !s.startsWith('/') && SH_RE.test(s); };
 let mq = 0;
 
-const cJ = v => isA(v) ? `[${v.map(cJ).join(',')}]` : (v && typeof v === 'object' ? `{${Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => `${JS(k)}:${cJ(v[k])}`).join(',')}}` : JS(v));
+const cJ = v => isA(v) ? `[${v.map(cJ).join(',')}]` : (isO(v) ? `{${Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => `${JS(k)}:${cJ(v[k])}`).join(',')}}` : JS(v));
 const isRF = n => !!(n && ((typeof n.format === 'number' && n.format > 0) || (typeof n.format === 'string' && n.format && n.format !== 'left') || +n.indent > 0 || n.style || +n.textFormat > 0 || n.textStyle || n.direction === 'rtl'));
 const sJ = r => {
   let p; try { p = asJ(r); } catch { return null; }
   const v = (n, d) => {
-    if (d > 32 || !n || typeof n !== 'object') return n;
+    if (d > 32 || !isO(n)) return n;
     if (isA(n)) return n.filter(x => x?.type !== GT).map(x => v(x, d + 1));
     if (n.type === GT) return;
     const o = {}; for (const k in n) { const c = v(n[k], d + 1); if (c !== undefined) o[k] = c; } return o;
@@ -40,19 +40,19 @@ const sJ = r => {
   if (!rt || !isA(rt[CH])) { const t = rmZ(fb); return { text: t, items: t.trim() ? [{ text: t }] : [], [HM]: !1, [B_UR]: !1 }; }
   const it = [], bl = [], push = v => { const s = String(v ?? ''); if (!s) return; const p = it.at(-1); if (p?.text !== undefined) p.text += s; else it.push({ text: s }); },
     toS = o => (o?.scopeItem?.case ? { [o.scopeItem.case]: o.scopeItem.value } : null),
-    ps = r => { if (!r) return null; if (sm) { const s = toS(sm instanceof Map ? sm.get(r) : sm[r]); if (s) return s; } if (typeof r === 'string' && r.trim()[0] === '{') try { const p = JP(r); return toS(p) || p; } catch {} return null; };
+    ps = r => { if (!r) return null; if (sm) { const s = toS(sm instanceof Map ? sm.get(r) : sm[r]); if (s) return s; } if (isS(r) && r.trim()[0] === '{') try { const p = JP(r); return toS(p) || p; } catch {} return null; };
   let un = 0;
   const wi = ns => {
     let ts = ''; const em = c => { ts += c; push(c); };
     for (const n of ns || []) {
-      if (!n || typeof n !== 'object' || n.type === GT) continue;
+      if (!isO(n) || n.type === GT) continue;
       const t = n.type, d = n.data, lb = t === 'linebreak';
       if (t && !SUP.has(t)) un = 1;
       if (t === 'autolink' || t === 'link') { ts += wi(n[CH]); continue; }
       if (lb || t === 'tab') { em(lb ? '\n' : '\t'); continue; }
       if (t === M_SC || t === M_BM) { const l = d?.mentionText ? '@' + d.mentionText : String((n.trigger || '') + (n.value || '')), p = ps(d?.data); ts += l; if (p && !p[SK]) it.push({ item: p }); else { if (d?.data && !p) un = 1; push(l); } continue; }
       if (isRF(n)) un = 1;
-      em(typeof n.text === 'string' ? n.text : (isA(n[CH]) ? n[CH].map(c => c?.text || '').join('') : ''));
+      em(isS(n.text) ? n.text : (isA(n[CH]) ? n[CH].map(c => c?.text || '').join('') : ''));
     }
     return ts;
   }, wl = (ln, d) => {
@@ -67,7 +67,7 @@ const sJ = r => {
       for (const s of sub) wl(s, d + 1);
     }
   };
-  rt[CH].forEach((b, i) => { if (!b || typeof b !== 'object') return; const bt = b.type; if ((bt && !SUP.has(bt)) || isRF(b)) un = 1; if (bt === 'list') return wl(b, 0); if (i > 0) push('\n\n'); const k = isA(b[CH]) ? b[CH] : [b]; if (bt === PG && !b[CH]?.length && rt[CH].length > 1) un = 1; bl.push(wi(k)); });
+  rt[CH].forEach((b, i) => { if (!isO(b)) return; const bt = b.type; if ((bt && !SUP.has(bt)) || isRF(b)) un = 1; if (bt === 'list') return wl(b, 0); if (i > 0) push('\n\n'); const k = isA(b[CH]) ? b[CH] : [b]; if (bt === PG && !b[CH]?.length && rt[CH].length > 1) un = 1; bl.push(wi(k)); });
   return { text: rmZ(bl.join('\n\n')), items: it, [HM]: it.some(x => !!x.item), [B_UR]: !!un };
 }, fM = (doc = G.document, h = null) => {
   if (!doc?.querySelectorAll) return null;
@@ -83,9 +83,9 @@ const sJ = r => {
   if (ed) try {
     const fk = Object.keys(ed).find(k => k.startsWith('__reactFiber$'));
     for (let f = fk ? ed[fk] : null, d = 0; f && d < 8; d++, f = f.return) { const mp = f.memoizedProps; for (const o of [mp, mp?.value]) {
-      if (!o || typeof o !== 'object') continue;
+      if (!isO(o)) continue;
       if (!box && o.inputBoxRef?.current) box = o.inputBoxRef.current;
-      if (!cid && typeof o[CI] === 'string') cid = o[CI].trim();
+      if (!cid && isS(o[CI])) cid = o[CI].trim();
       if (ib(o.sendWithModEnter)) swm = o.sendWithModEnter; else if (ib(o.sendWithEnter)) swm = !o.sendWithEnter;
     } }
   } catch {}
@@ -194,8 +194,8 @@ function cCA({ document: doc = G.document, window: win = G.window, location: loc
         we = !curT && cln, { allowOverwriteDraft: ao, expectedWalSnapshot: ews, expectedWalText: ewt, settleMs: ms = 30, submit: sbO } = opts;
       let wO = !1;
       if (!we && !isSl(rawT)) {
-        if (ews && typeof ews === 'object') wO = sM(ed, box, ews) && (!m0.items.length || !!box?.[SM]);
-        else if (typeof ewt === 'string' && ewt) wO = rawT === ewt && cln;
+        if (isO(ews)) wO = sM(ed, box, ews) && (!m0.items.length || !!box?.[SM]);
+        else if (isS(ewt) && ewt) wO = rawT === ewt && cln;
       }
       if (!ao && !we && !wO) return fail('composer-occupied');
       const cf = sF(focus), sms = isF(ms) ? ms : 30, okC = () => hC(ed, { expectedFocus: cf }), sg = nG, ow = we || wO;
