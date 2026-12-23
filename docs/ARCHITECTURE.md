@@ -1,4 +1,4 @@
-# Architecture (`agy-auto-compact` v2.0.0)
+# Architecture (`agy-auto-compact` v2.0.1)
 
 ## 1. Design Philosophy & Ecosystem Division of Labor
 
@@ -8,7 +8,7 @@
 |---|---|---|---|
 | **`agy-powertools`** | Always-on platform suite | Quota/account management, native UI enhancements, external subagent orchestration | Does **not** manage native Antigravity session `/compact` or resend queueing; `agy-auto-compact` works standalone with zero hard dependency on it |
 | **`agy-auto-compact`** (this repo) | **Pre-Compact & Compaction Dispatch** | Tracks LS/SQLite SSOT usage, triggers Idle-Safepoint or Pre-Send `/compact`, guarantees zero-loss WAL resend across tab switches, hosts Aux Pane dashboard, and provides a thin `PreInvocation` delegate to `agy-context` (disabled by default via `hooks.json` `enabled: false`) | Reads/writes `~/.gemini/antigravity/plugin_data/agy-auto-compact/`; reads `conversations/*.db` strictly read-only |
-| **`agy-transcript-search`** | **On-Demand Historical Retrieval** | Read-only SQLite FTS5 & ReDoS-safe regex search across full conversation history (`<= 4096` UTF-8 bytes/call) | Referenced by the `PreInvocation` rehydration prompt when deeper pre-compact details are needed |
+| **`agy-context`** | **On-Demand Historical Retrieval & Post-Compact Guard** | Read-only SQLite FTS5, ReDoS-safe regex, optional local semantic hybrid search (`<= 4096` UTF-8 bytes/call), and `PreInvocation` rehydration | Referenced by the `PreInvocation` rehydration flow when deeper pre-compact details are needed |
 
 ---
 

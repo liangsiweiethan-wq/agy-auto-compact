@@ -76,7 +76,7 @@ Release archives contain the clean runtime payload only (excluding `scripts/` an
 ```bash
 sha256sum -c SHA256SUMS.txt
 mkdir -p ~/.gemini/config/plugins
-tar -xzf agy-auto-compact-v2.0.0.tar.gz -C ~/.gemini/config/plugins/
+tar -xzf agy-auto-compact-v2.0.1.tar.gz -C ~/.gemini/config/plugins/
 agy plugin enable agy-auto-compact
 ```
 

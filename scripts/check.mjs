@@ -160,8 +160,8 @@ async function checkRendererBundle(repoRoot, errors) {
   }
 
   const realBundle = mod.buildRendererBundle({
-    config: DEFAULT_CONFIG,
-    bridgeNonce: 'check-nonce-0000',
+    config: { ...DEFAULT_CONFIG, mode: 'pre-send-auto', focusPrompt: '' },
+    bridgeNonce: '0123456789abcdef0123456789abcdef',
     stateSnapshot: { sessions: {}, outbox: [] },
   });
   if (!realBundle || typeof realBundle.code !== 'string' || !realBundle.buildHash) {

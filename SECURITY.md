@@ -23,7 +23,7 @@
   - Serves `SafeContentFrame`-compatible HTML/CSS/JS constructed exclusively with `document.createElement`, `textContent`, `setAttribute`, and `replaceChildren`.
 - **CDP Bridge Hardening (`src/sidecar/cdp-client.mjs` & `cdp-bridge.mjs`)**:
   - Verifies `/json/version` browser identity and validates `ws://127.0.0.1:<port>/devtools/page/...` URLs (zero query/hash/credentials).
-  - Targets strictly verified Antigravity Hub pages matching the active LS HTTPS port + live DOM readiness probe, with exponential backoff and target quarantine (`30s -> 60s -> 120s -> 300s`) on `Page.getFrameTree` timeouts.
+  - Targets strictly verified Antigravity Hub pages matching the active LS HTTP or HTTPS port + live DOM readiness probe, with exponential backoff and target quarantine (`30s -> 60s -> 120s -> 300s`) on `Page.getFrameTree` timeouts.
   - Binds `Runtime.addBinding('__agyAutoCompactBridge')` gated by per-session `bridgeNonce`, verified top-frame default `executionContextId`, `16,384`-byte payload limit, and per-window rate limiting.
   - Incremental state/config updates push lightweight JSON diffs via `__agyAutoCompact.applyState(...)` instead of re-injecting scripts.
 

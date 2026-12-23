@@ -2,7 +2,7 @@ import { CI, CMI, cT, dLoc, FM, FP, G, HB, isA, isBusy, isF, isO, isS, JS, lx, R
 import { cCA, fail, hC, M_BM, M_SC } from './composer-adapter.mjs';
 import { mkUi } from './pill-ui.mjs';
 
-const MAX_B = 16384, te = typeof TextEncoder === 'function' ? new TextEncoder() : null, uLen = s => (te ? te.encode(s).length : s.length), busy = isBusy, PS = 'preSendSubmit', CC = 'confirmCompact', GH = 'generateHandoff', isSub = t => t === PS || t === CC, SIP = 'shouldInterceptPreSend';
+const MAX_B = 16384, te = typeof TextEncoder === 'function' ? new TextEncoder() : null, uLen = s => (te ? te.encode(s).length : s.length), busy = isBusy, PS = 'preSendSubmit', CC = 'confirmCompact', GH = 'generateHandoff', SC = 'saveConfig', isSub = t => t === PS || t === CC, SIP = 'shouldInterceptPreSend';
 function fitP(o) {
   let r = JS(o); if (uLen(r) <= MAX_B) return { raw: r };
   const p = o.type === 'action' && o.payload, s = p ? p.snapshot : (o.type === PS ? o.snapshot : null);
@@ -21,12 +21,12 @@ export function initRendererRuntime({ config = {}, meta = {}, bridgeNonce = '', 
   } catch { return null; }
   const prev = G.__agyAutoCompact;
   if (prev) {
-    if (meta.buildHash && prev.buildHash === meta.buildHash && prev.applyState) { prev.applyState({ config, bridgeNonce, ...initialState }); return prev; }
+    if (meta.buildHash && prev.buildHash === meta.buildHash && prev.applyState) return prev.applyState({ config, bridgeNonce, ...initialState }), prev;
     prev.dispose?.();
   }
   let cfg = { mode: 'idle-auto', percentThreshold: 60, tokenThreshold: 240000, idleGraceMs: 15000, maxAutoCompactions: 2, ...config }, cn = bridgeNonce, seq = 0, ht = null, lh = 0, dead = 0, lNg = 0;
   const st = { sessions: {}, outbox: [], ...initialState }, ak = new Map(), pd = new Map(), ss = c => c && st.sessions?.[c],
-    sy = k => tr(dLoc(cfg.language), k), tt = (k, ms = 2500) => pl.showToast(sy(k), ms), nid = n => `ac-${n}-${Date.now()}`, clip = t => { void nav?.clipboard?.writeText?.(t); },
+    sy = k => tr(dLoc(cfg.language), k), tt = (k, ms = 2500) => pl.showToast(sy(k), ms), se = () => tt('se', 2e3), mc = p => (cfg = { ...cfg, ...p }), nid = n => `ac-${n}-${Date.now()}`, clip = t => { void nav?.clipboard?.writeText?.(t); },
     dS = (cid, sn) => JS([cid || '', String(sn?.text || ''), sn?.items?.filter?.(x => x?.item) || [], sn?.media?.items || []]),
     nG = () => ca.getNavGen(), sPd = () => { const g = nG(); if (g !== lNg) { lNg = g; pd.clear(); } },
     cPd = (cid, sg) => { const p = cid && pd.get(cid); if (p && (!sg || p.sig === sg)) pd.delete(cid); },
@@ -39,7 +39,7 @@ export function initRendererRuntime({ config = {}, meta = {}, bridgeNonce = '', 
     },
     ack = (r, m) => {
       if (!r.ok) return;
-      const id = r.requestId, sub = isSub(m.type), soft = sub ? sT(() => { if (ak.has(id)) tt('dk'); }, 3000) : null, hard = sT(() => { ak.delete(id); soft && cT(soft); if (sub) tt('dk'); }, 15000);
+      const id = r.requestId, sub = isSub(m.type), soft = sub ? sT(() => ak.has(id) && tt('dk'), 3e3) : null, hard = sT(() => { ak.delete(id); soft && cT(soft); sub ? tt('dk') : m.type === SC && se(); }, 15e3);
       ak.set(id, { ...m, sentAt: Date.now(), soft, hard });
     },
     tA = (type, o, cid, card, ed, bx, sn, sg) => { const r = tx(type, o); if (!r.ok) tt('dk'); else ack(r, { type: o.action || type, [CI]: cid, card, editor: ed, box: bx, snapshot: sn, sig: sg, navGen: nG() }); },
@@ -51,13 +51,13 @@ export function initRendererRuntime({ config = {}, meta = {}, bridgeNonce = '', 
         const s = ss(cid), pct = +s?.usedPercent, tok = +s?.usedTokens, max = +s?.maxTokens, ip = s?.[SIP], over = (p, t) => (isF(pct) && pct >= p) || (isF(tok) && tok >= t);
         if (!cFit(cid, sn)) { if (busy(s?.fsmState) || cfg.mode !== 'idle-auto' || ip) tt('tl2'); return !1; }
         if (busy(s?.fsmState)) return !0;
-        if (isShortConfirm && !over(85, max > 0 ? max * 0.85 : 1e18)) return !1;
-        return typeof ip === 'boolean' ? ip : ((cfg.mode === 'pre-send-auto' || cfg.mode === 'confirm') && over(cfg.percentThreshold, cfg.tokenThreshold));
+        if (isShortConfirm && !over(85, max > 0 ? max * .85 : 1e18)) return !1;
+        return typeof ip === 'boolean' ? ip : (['confirm', 'pre-send-auto'].includes(cfg.mode) && over(cfg.percentThreshold, cfg.tokenThreshold));
       },
       onSubmitIntercepted({ [CI]: cid, snapshot: rawSn, card, editor: ed, box }) {
         const { sn, sg } = bSn(cid, rawSn);
         if ([...ak.values()].some(v => v.type === PS && v.sig === sg)) return;
-        if (busy(ss(cid)?.fsmState)) return tt('cp', 2000);
+        if (busy(ss(cid)?.fsmState)) return tt('cp', 2e3);
         if (cfg.mode === 'confirm') return pl.showConfirm({ [CI]: cid, snapshot: sn, [FP]: cfg[FP], [FM]: cfg[FM] });
         tA(PS, { [CI]: cid, snapshot: sn, mode: cfg.mode }, cid, card, ed, box, sn, sg);
       },
@@ -84,20 +84,20 @@ export function initRendererRuntime({ config = {}, meta = {}, bridgeNonce = '', 
         const r = tx('action', { [CI]: cid, action, payload: body });
         if (cpH) ack(r, { type: action, copy: 1 });
       },
-      onSaveConfig(p) { cfg = { ...cfg, ...p }; pl.render(); ack(tx('saveConfig', { config: p }), { type: 'saveConfig' }); },
-      onOpenAuxPane() { if (win?.sidecar?.ui?.toggleAuxPane) win.sidecar.ui.toggleAuxPane({ open: !0 }); else tx('action', { [CI]: cc(), action: 'openAuxPane' }); },
+      onSaveConfig(p) { const r = tx(SC, { config: p }); r.ok ? ack(r, { type: SC, patch: p }) : se(); },
+      onOpenAuxPane() { const u = win?.sidecar?.ui; u?.toggleAuxPane ? u.toggleAuxPane({ open: !0 }) : tx('action', { [CI]: cc(), action: 'openAuxPane' }); },
     });
   ca.attach(); pl.mount();
   const cOk = e => { const a = ax(), rt = rtId(); return a && a[CI] === e[CI] && (!rt || rt === e[CI]) && nG() === e.navGen && a.editor === e.editor && a.box === e.box && ca.snapshotMatches(a.editor, a.box, e.snapshot) ? a : null; },
     cm = e => { const a = cOk(e); return a ? (ca.clearComposer(a.editor, a.box, { clearMedia: !0 }), !0) : !1; },
-    mo = { version: meta.version || '2.0.0', buildHash: meta.buildHash || '', pluginId: meta.pluginId || 'agy-auto-compact' },
+    mo = { version: meta.version || '2.0.1', buildHash: meta.buildHash || '', pluginId: meta.pluginId || 'agy-auto-compact' },
     api = {
       ...mo, get config() { return { ...cfg }; },
       getActiveCascadeId: cc, getTabOverrides: cid => (!cid || cc() === cid) ? pl.getConfirm() : null,
       applyState(p = {}) {
         if (dead || !isO(p)) return { ...cfg };
         if (isS(p.bridgeNonce) && p.bridgeNonce) cn = p.bridgeNonce;
-        if (p.config) cfg = { ...cfg, ...p.config };
+        if (p.config) mc(p.config);
         if (p.sessions) st.sessions = p.sessions;
         if (isA(p.outbox)) st.outbox = p.outbox;
         pl.render(); return { ...cfg };
@@ -116,8 +116,8 @@ export function initRendererRuntime({ config = {}, meta = {}, bridgeNonce = '', 
         e.soft && cT(e.soft); cT(e.hard); ak.delete(rid);
         if (Date.now() - e.sentAt > 14500) return !1;
         const t = e.type, cid = e[CI], wal = !!res?.[CMI], ok = res?.ok !== !1;
-        if (t === 'saveConfig') return tt(ok ? 'sa' : 'se', 2000), !0;
-        if (t === GH) return e.copy && res[HB] && (clip(res[HB]), tt('cd', 2000)), !0;
+        if (t === SC) return res?.ok === !0 ? (mc(isO(res?.config) ? res.config : e.patch), pl.render(), tt('sa', 2e3)) : se(), !0;
+        if (t === GH) return e.copy && res[HB] && (clip(res[HB]), tt('cd', 2e3)), !0;
         if (!isSub(t)) return !1;
         if (t === PS && res?.intercepted === !1) {
           if (res?.failOpen === !0) {
@@ -127,10 +127,10 @@ export function initRendererRuntime({ config = {}, meta = {}, bridgeNonce = '', 
           if (res?.sessionState && cid) { st.sessions = { ...st.sessions, [cid]: res.sessionState }; if (res.mode) cfg.mode = res.mode; pl.render(); }
           return tt(res?.[CMI] ? 'op' : 'dk'), !1;
         }
-        if (t === PS ? (res?.intercepted === !0 && wal) : (ok && wal)) {
+        if (wal && (t === PS ? res?.intercepted === !0 : ok)) {
           if (t === CC) pl.clearConfirm(cid);
           if (!cm(e)) return tt('dk'), !1;
-          cPd(cid, e.sig); if (!ok) tt('op', 3000);
+          cPd(cid, e.sig); if (!ok) tt('op', 3e3);
           return !0;
         }
         return tt(res?.intercepted && !ok && wal ? 'op' : 'dk'), !1;

@@ -338,7 +338,8 @@ describe('unit: renderer bundle & aux-server', () => {
     doc.querySelector('[data-testid="agy-ac-gear"]').dispatchEvent(new FakeEvent('click'));
     const saveBtn = doc.querySelector('[data-testid="agy-ac-save-btn"]');
     const pctIn = doc.querySelector('[data-testid="agy-ac-percent-input"]');
-    assert.ok(saveBtn && pctIn);
+    const graceIn = doc.querySelector('[data-testid="agy-ac-grace-input"]');
+    assert.ok(saveBtn && pctIn && graceIn);
 
     // No edits -> sends nothing
     saveBtn.dispatchEvent(new FakeEvent('click'));
@@ -359,6 +360,35 @@ describe('unit: renderer bundle & aux-server', () => {
     assert.equal(sandbox.__agyAutoCompact.onBridgeAck(saveMsg.requestId, { ok: true }), true);
     assert.equal(sandbox.__agyAutoCompact.config.maxAutoCompactions, 0);
     assert.equal(sandbox.__agyAutoCompact.config.idleGraceMs, 5000);
+
+    // After external update, editing only idleGraceMs must NOT resend stale percentThreshold: 75
+    sandbox.__agyAutoCompact.applyState({ config: { percentThreshold: 85 } });
+    graceIn.value = '10'; graceIn.dispatchEvent(new FakeEvent('input'));
+    saveBtn.dispatchEvent(new FakeEvent('click'));
+    const saveMsg2 = bridgeCalls.filter(m => m.type === 'saveConfig')[1];
+    assert.deepEqual(saveMsg2.config, { idleGraceMs: 10000 });
+    assert.equal(sandbox.__agyAutoCompact.onBridgeAck(saveMsg2.requestId, { ok: true }), true);
+    assert.equal(sandbox.__agyAutoCompact.config.percentThreshold, 85);
+
+    // Rejected mode change from confirm -> off must NOT weaken confirmed policy
+    sandbox.__agyAutoCompact.applyState({ config: { mode: 'confirm' } });
+    const modeSel = doc.querySelector('[data-testid="agy-ac-mode-select"]');
+    const saveBtn3 = doc.querySelector('[data-testid="agy-ac-save-btn"]');
+    modeSel.value = 'off'; modeSel.dispatchEvent(new FakeEvent('change'));
+    saveBtn3.dispatchEvent(new FakeEvent('click'));
+    const saveMsg3 = bridgeCalls.filter(m => m.type === 'saveConfig')[2];
+    assert.ok(saveMsg3);
+    assert.equal(sandbox.__agyAutoCompact.config.mode, 'confirm');
+    assert.equal(sandbox.__agyAutoCompact.onBridgeAck(saveMsg3.requestId, { ok: false, error: 'config-concurrent-modification' }), true);
+    assert.equal(sandbox.__agyAutoCompact.config.mode, 'confirm');
+
+    // Empty ack (missing ok: true) must NOT be treated as a confirmed saveConfig
+    modeSel.value = 'off'; modeSel.dispatchEvent(new FakeEvent('change'));
+    saveBtn3.dispatchEvent(new FakeEvent('click'));
+    const saveMsg4 = bridgeCalls.filter(m => m.type === 'saveConfig')[3];
+    assert.ok(saveMsg4);
+    assert.equal(sandbox.__agyAutoCompact.onBridgeAck(saveMsg4.requestId, {}), true);
+    assert.equal(sandbox.__agyAutoCompact.config.mode, 'confirm');
     sandbox.__agyAutoCompact.dispose();
   });
 });

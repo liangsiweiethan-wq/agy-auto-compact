@@ -4,6 +4,21 @@ All notable changes to `agy-auto-compact` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-23
+
+### Changed
+
+- **Config Hardening & UI/Pill Sync (`ee317ff`)**: Switched UI/pill config saves to sparse patches with serialized flushing, strict integer validation, `409` disk conflict detection, and hot-reload logging; exposed `maxAuto` and thresholds in `npm run doctor`.
+- **Hook Consolidation & Doc Alignment (`37a1e16`, `c7e5c38`)**: Disabled the redundant `PreInvocation` hook by default (`hooks.json` `"enabled": false`) and replaced duplicated rehydration modules with a thin fail-open delegate to sibling `agy-context`; unified `README.en.md` and domain-named unit test suites.
+- **Version Alignment**: Bumped `package.json`, `plugin.json`, `src/shared/constants.mjs`, `src/renderer/bridge-client.mjs`, `docs/ARCHITECTURE.md`, `README.md`, and `README.en.md` to `2.0.1`.
+
+### Fixed
+
+- Matched Antigravity Hub CDP targets strictly by protocol against `lsHttpPort` / `lsHttpsPort` (`ee317ff`).
+- Woke `idle-auto` sessions armed after a concurrency-cap collision (`f2f70b9`).
+- Avoided multi-model compaction double-counting, supported `maxAutoCompactions: 0` (unlimited) with capped state UI (`c372cfa`), ignored foreign `PLUGIN_DATA` directories (`2acaa8f`), and added `rehydrateEnabled` toggle with `agy-context` marker deduplication (`9541a99`).
+- Replaced legacy `agy-transcript-search` references in `README.md` and `docs/ARCHITECTURE.md` with `agy-context`.
+
 ## [2.0.0] - 2026-12-07
 
 ### Added

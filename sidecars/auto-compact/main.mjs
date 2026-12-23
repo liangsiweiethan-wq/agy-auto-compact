@@ -177,7 +177,7 @@ export function createSidecarController({
 
   const refreshConfigIfChanged = ({ force = false, apply = true } = {}) => {
     const cfgPath = join(dataDir, 'config.json');
-    if (!existsSync(cfgPath)) return { ok: true, config: lastGoodConfig, changed: false, mtimeMs: null };
+    if (!existsSync(cfgPath)) return { ok: true, config: lastGoodConfig, changed: false, mtimeMs: null, fileState: { exists: false } };
     let mtimeMs = lastConfigMtimeMs;
     try { mtimeMs = statSync(cfgPath).mtimeMs; } catch {}
     if (!force && mtimeMs === lastConfigMtimeMs) return { ok: true, config: lastGoodConfig, changed: false, mtimeMs };
@@ -203,7 +203,7 @@ export function createSidecarController({
         });
       }
     }
-    return { ok: true, config: loaded.config, changed, mtimeMs };
+    return { ok: true, config: loaded.config, changed, mtimeMs, fileState: loaded.fileState };
   };
 
   const updateConfig = (nextPatch) => {
@@ -226,7 +226,9 @@ export function createSidecarController({
     if (disk.mtimeMs !== null && existsSync(cfgPath)) {
       try { if (statSync(cfgPath).mtimeMs !== disk.mtimeMs) return { ok: false, status: 409, error: 'config-concurrent-modification' }; } catch {}
     }
-    const saved = writeConfigAtomic(dataDir, merged);
+    let saved;
+    try { saved = writeConfigAtomic(dataDir, merged, { expectedState: disk.fileState }); }
+    catch (err) { if (err?.code === 'CONFIG_CONCURRENT_MODIFICATION') return { ok: false, status: 409, error: 'config-concurrent-modification' }; throw err; }
     const prevPersist = lastGoodConfig.persistOutboxWal;
     lastGoodConfig = saved.config;
     lastConfigMtimeMs = saved.mtimeMs;

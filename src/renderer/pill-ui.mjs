@@ -8,7 +8,7 @@ const PX = 'agy-ac-', TID = 'data-testid', ROOT = 'data-agy-ac-root', RSEL = `[$
 function mkUi({ document: doc = G.document, window: win = G.window, navigator: nav = G.navigator, MutationObserverCtor: MO = G.MutationObserver, composer, onAction = () => {}, onSaveConfig = () => {}, onOpenAuxPane = () => {}, getSnapshotState = () => ({}) } = {}) {
   let sO = 0, cf = null, ts = '', tT = null, tG = null, tM = null, obs = null, dead = 0, lSig = '';
   const { findMainComposer: fC, getComposerMeta: gM } = composer,
-    sa = (n, k, v) => n.setAttribute(k, String(v)), on = (n, e, f) => n.addEventListener(e, f), rc = (n, ...a) => n.replaceChildren(...a), stG = () => { if (tG) { ci(tG); tG = null; } }, r1 = () => rn(1), cfId = s => 'confirm-' + s,
+    sa = (n, k, v) => n.setAttribute(k, String(v)), on = (n, e, f) => n.addEventListener(e, f), rc = (n, ...a) => n.replaceChildren(...a), stG = () => tG && (ci(tG), tG = null), r1 = () => rn(1), cfId = s => 'confirm-' + s,
     mk = (tag, cls, txt, id, at) => { const n = doc.createElement(tag); if (cls) n.className = cls.replace(/\S+/g, PX + '$&'); if (txt != null && txt !== '') n[TC] = String(txt); if (id) sa(n, TID, PX + id); if (at) for (const k in at) if (at[k] != null) sa(n, k, at[k]); return n; },
     btn = (l, id, fn, pri, c = 'btn', dis) => { const b = mk('button', c, l, id, { type: 'button' }); if (pri) sa(b, 'data-primary', 'true'); if (dis) { b.disabled = !0; sa(b, 'disabled', ''); } on(b, 'click', e => { e.preventDefault(); e.stopPropagation(); if (!b.disabled) fn(b); }); return b; },
     sel = (o, v, loc, id, p = '') => { const s = mk('select', 'in', '', id); o.forEach((val, i) => { const op = mk('option', '', tr(loc, p + i), '', { value: val }); op.selected = v === val; s.appendChild(op); }); return s; },
@@ -51,7 +51,7 @@ function mkUi({ document: doc = G.document, window: win = G.window, navigator: n
       }, 1);
       show('confirm', cf?.[CI] === cid, b => {
         const ps = pS(cfId('preset'), cf[FP] ?? c[FP]), ip = pI(cfId('prompt'), cf[FM] ?? c[FM]);
-        on(ps, 'change', () => { cf[FP] = ps.value; }); on(ip, 'input', () => { cf[FM] = ip.value; });
+        on(ps, 'change', () => cf[FP] = ps.value); on(ip, 'input', () => cf[FM] = ip.value);
         rc(b, mk('div', '', t('ct', { usage: uTxt })), row(t('fp'), ps, ip), acts(btn(t('cc'), cfId('submit'), () => ac('confirmCompact', { snapshot: cf.snapshot, [FP]: ps.value, [FM]: ip.value }), 1), btn(t('bo'), cfId('bypass'), () => { const sn = cf.snapshot; cf = null; ac('bypassOnce', { snapshot: sn }); r1(); }), btn(t('ca'), cfId('cancel'), () => { cf = null; ac('cancelConfirm'); r1(); })));
       });
       show('settings', sO, b => {
@@ -60,15 +60,15 @@ function mkUi({ document: doc = G.document, window: win = G.window, navigator: n
           num = (id, a, z, k, fb, m = 1) => tk(inp(id + '-input', 'in', { type: 'number', min: a, max: z }, rd((c[k] ?? fb) / m)), k, 'input', iv(a, z, m)),
           mS = tk(sel(MODES, c.mode || 'idle-auto', loc, 'mode-select', 'm'), 'mode', 'change'), pN = num('percent', 10, 95, 'percentThreshold', 60), tN = num('token', 10, 2e3, 'tokenThreshold', 24e4, 1e3), gN = num('grace', 1, 120, 'idleGraceMs', 15e3, 1e3),
           fS = tk(pS('focus-preset', c[FP]), FP, 'change'), fI = tk(pI('focus-prompt', c[FM]), FM);
-        rc(b, row(t('ml'), mS), row(t('tl'), acts(pN, '%/', tN, 'k')), row(t('gl'), gN), row(t('fp'), fS, fI), acts(btn(t('sv'), 'save-btn', () => { for (const _ in d) return onSaveConfig({ ...d }); }, 1), btn(t('oa'), 'open-aux', () => onOpenAuxPane()), btn(t('cl'), 'close-settings', () => { sO = 0; r1(); })));
+        rc(b, row(t('ml'), mS), row(t('tl'), acts(pN, '%/', tN, 'k')), row(t('gl'), gN), row(t('fp'), fS, fI), acts(btn(t('sv'), 'save-btn', () => { const p = { ...d }; for (const k in d) delete d[k]; for (const _ in p) return onSaveConfig(p); }, 1), btn(t('oa'), 'open-aux', onOpenAuxPane), btn(t('cl'), 'close-settings', () => { sO = 0; r1(); })));
       });
       show('pill', 1, pill => {
-        const dot = c.mode === 'off' ? 'OFF' : s.circuitOpen ? 'CIRCUIT_OPEN' : (!s.paused && capped && fsm === 'IDLE' ? 'CAPPED' : fsm),
-          stTxt = c.mode === 'off' ? t('mO') : s.circuitOpen ? t('co') : s.paused ? t('pa') : fsm === GW ? gs(gSec) : (ST[fsm] ? t(ST[fsm]) : (capped ? t('hd') : '')),
+        const off = c.mode === 'off', dot = off ? 'OFF' : s.circuitOpen ? 'CIRCUIT_OPEN' : (!s.paused && capped && fsm === 'IDLE' ? 'CAPPED' : fsm),
+          stTxt = off ? t('mO') : s.circuitOpen ? t('co') : s.paused ? t('pa') : fsm === GW ? gs(gSec) : (ST[fsm] ? t(ST[fsm]) : (capped ? t('hd') : '')),
           kids = [mk('span', 'dot', '', '', { [DR]: 'dot', 'data-state': dot }), mk('span', '', uTxt, 'usage')];
         if (stTxt) kids.push(mk('span', '', stTxt, '', { [DR]: 'status' }));
         const add = (k, id, a, dis) => kids.push(btn(t(k), id + '-btn', () => ac(a), 0, 'link', dis));
-        if (c.mode !== 'off') {
+        if (!off) {
           if (fsm === GW) { add('sn', 'snooze', 'cancelGrace'); add('ca', 'cancel-grace', 'cancelGrace'); }
           else if (s.circuitOpen || s.paused) add(...(s.circuitOpen ? ['rc', 'reset'] : ['rs', 'resume']), 'resumeSession');
           add('cn', 'compact-now', 'compactNow', busy);
@@ -77,7 +77,7 @@ function mkUi({ document: doc = G.document, window: win = G.window, navigator: n
         kids.push(btn('⚙', 'gear', () => { sO = !sO; r1(); }, 0, 'link'));
         rc(pill, ...kids);
       }, 0, 'pill');
-      show('toast', ts, b => { b[TC] = ts; });
+      show('toast', ts, b => b[TC] = ts);
     },
     sc = () => { if (!dead && !tM) tM = sT(() => { tM = null; rn(); }, 40); }, wl = k => ['popstate', 'hashchange'].forEach(e => win?.[k]?.(e, sc));
   return {

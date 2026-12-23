@@ -1,7 +1,7 @@
 {
   "name": "agy-auto-compact",
   "displayName": "AGY Auto Compact",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Zero-dependency Antigravity v2 companion plugin combining idle-safepoint and pre-send auto /compact, transactional WAL outbox for zero-loss cross-tab resend, Aux Pane dashboard, and lean post-compaction PreInvocation rehydration.",
   "logo": "assets/logo.svg",
   "author": "liangsiweiethan-wq",

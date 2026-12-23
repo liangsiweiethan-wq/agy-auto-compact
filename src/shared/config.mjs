@@ -10,7 +10,7 @@ import {
   VALID_MODES,
   VALID_TRANSPORT_MODES,
 } from './constants.mjs';
-import { clampInt, formatUsageText, writeFileAtomic } from './util.mjs';
+import { clampInt, fileStatesEqual, formatUsageText, snapshotFileState, writeFileAtomic } from './util.mjs';
 
 export function sanitizeFocusPrompt(raw) {
   if (typeof raw !== 'string') return '';
@@ -150,9 +150,16 @@ function resolveConfigPath(targetPath) {
 export function loadConfigSafe(targetPath = resolveDataDir(), lastGoodConfig = null) {
   const configPath = resolveConfigPath(targetPath);
   if (!existsSync(configPath)) {
-    return { ok: true, missing: true, config: normalizeConfig(DEFAULT_CONFIG), error: '' };
+    return { ok: true, missing: true, config: normalizeConfig(DEFAULT_CONFIG), error: '', fileState: { exists: false } };
   }
+  const fileState = snapshotFileState(configPath);
   try {
+    if (!fileState) {
+      throw Object.assign(new Error('CONFIG_SNAPSHOT_ERROR'), { code: 'CONFIG_SNAPSHOT_ERROR' });
+    }
+    if (!fileState.exists) {
+      return { ok: true, missing: true, config: normalizeConfig(DEFAULT_CONFIG), error: '', fileState };
+    }
     const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw Object.assign(new Error('INVALID_CONFIG_ROOT'), { code: 'INVALID_CONFIG_ROOT' });
@@ -181,7 +188,7 @@ export function loadConfigSafe(targetPath = resolveDataDir(), lastGoodConfig = n
         throw Object.assign(new Error('INVALID_CONFIG_FOCUS_PRESET'), { code: 'INVALID_CONFIG_FOCUS_PRESET' });
       }
     }
-    return { ok: true, missing: false, config: normalizeConfig(parsed), error: '' };
+    return { ok: true, missing: false, config: normalizeConfig(parsed), error: '', fileState };
   } catch (err) {
     const fallback = lastGoodConfig
       ? normalizeConfig(lastGoodConfig)
@@ -195,10 +202,20 @@ export function loadConfigSafe(targetPath = resolveDataDir(), lastGoodConfig = n
   }
 }
 
-export function writeConfigAtomic(targetPath = resolveDataDir(), rawConfig = DEFAULT_CONFIG) {
+export function writeConfigAtomic(targetPath = resolveDataDir(), rawConfig = DEFAULT_CONFIG, opts = undefined) {
   const configPath = resolveConfigPath(targetPath);
   const normalized = normalizeConfig(rawConfig);
-  writeFileAtomic(configPath, JSON.stringify(normalized, null, 2) + '\n', 0o600);
+  const hasExpected = Boolean(opts && Object.hasOwn(opts, 'expectedState'));
+  const expected = opts?.expectedState;
+  if (hasExpected && (!expected || typeof expected.exists !== 'boolean')) {
+    throw Object.assign(new Error('config-concurrent-modification'), { code: 'CONFIG_CONCURRENT_MODIFICATION' });
+  }
+  const beforeRename = hasExpected ? () => {
+    if (!fileStatesEqual(snapshotFileState(configPath), expected)) {
+      throw Object.assign(new Error('config-concurrent-modification'), { code: 'CONFIG_CONCURRENT_MODIFICATION' });
+    }
+  } : undefined;
+  writeFileAtomic(configPath, JSON.stringify(normalized, null, 2) + '\n', 0o600, beforeRename ? { beforeRename } : undefined);
   let mtimeMs = Date.now();
   try { mtimeMs = statSync(configPath).mtimeMs; } catch {}
   return { path: configPath, config: normalized, mtimeMs };

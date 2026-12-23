@@ -10,6 +10,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeSync,
 } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
@@ -72,7 +73,31 @@ export function safeErrorMessage(errOrMsg, maxLen = 240) {
   return sanitized.length > maxLen ? sanitized.slice(0, maxLen) + '...' : sanitized;
 }
 
-export function writeFileAtomic(filePath, data, mode = 0o600) {
+export function snapshotFileState(filePath) {
+  try {
+    const st = statSync(filePath);
+    const buf = readFileSync(filePath);
+    return {
+      exists: true,
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      sha256: createHash('sha256').update(buf).digest('hex'),
+    };
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { exists: false };
+    return null;
+  }
+}
+
+export function fileStatesEqual(a, b) {
+  if (!a || !b || a.exists !== b.exists) return false;
+  if (!a.exists) return true;
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.sha256 === b.sha256;
+}
+
+export function writeFileAtomic(filePath, data, mode = 0o600, opts = undefined) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmpPath = join(dir, `.${basename(filePath)}.ac.tmp.${process.pid}.${randomBytes(4).toString('hex')}`);
@@ -87,6 +112,7 @@ export function writeFileAtomic(filePath, data, mode = 0o600) {
     fsyncSync(fd);
     closeSync(fd);
     fd = null;
+    if (typeof opts?.beforeRename === 'function') opts.beforeRename();
     renameSync(tmpPath, filePath);
   } catch (err) {
     if (fd !== null) {

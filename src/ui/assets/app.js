@@ -51,6 +51,7 @@
   if (!rootEl) return;
 
   let state = { config: {}, sessions: [], outbox: [], recentOutcomes: [] };
+  let confirmedCfg = {}, failedKeys = new Set();
   let doctorReport = null, handoffText = '', langOverride = '', manualToken = '', needsAuth = false, saveNote = '', saveTimer = null, pendingPatch = null, inFlightPatch = null, saveInFlight = false, cfgMutationSeq = 0, lastLang = '', cfgInit = false;
   const hdrEl = document.createElement('div'), authEl = document.createElement('div'), sessEl = document.createElement('div');
   const obEl = document.createElement('div'), cfgEl = document.createElement('div'), telEl = document.createElement('div');
@@ -92,17 +93,20 @@
     if (manualToken) headers['X-Sidecar-Token'] = manualToken;
     const ac = typeof AbortController === 'function' ? new AbortController() : null;
     const init = { method: opts.method || 'GET', headers, ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}), ...(ac ? { signal: ac.signal } : {}) };
-    const reqP = typeof window.sidecar?.fetch === 'function' ? window.sidecar.fetch(path, init) : fetch(path, init);
-    const res = await new Promise((resolve, reject) => {
-      const toId = setTimeout(() => { try { ac?.abort(); } catch {} reject(new Error('timeout')); }, opts.timeoutMs || 10000);
-      Promise.resolve(reqP).then(v => { clearTimeout(toId); resolve(v); }, e => { clearTimeout(toId); reject(e); });
+    const rawP = typeof window.sidecar?.fetch === 'function' ? window.sidecar.fetch(path, init) : fetch(path, init);
+    const reqP = Promise.resolve(rawP).then(async res => {
+      const status = typeof res?.status === 'number' ? res.status : (res?.ok === false ? 500 : 200);
+      const httpOk = res?.ok !== undefined ? Boolean(res.ok) : (status >= 200 && status < 300);
+      let data = {};
+      if (typeof res?.json === 'function') data = await res.json().catch(() => ({}));
+      else if (typeof res?.text === 'function') { try { data = JSON.parse(await res.text()); } catch {} }
+      else if (res && typeof res.body === 'object') data = res.body;
+      return { status, httpOk, data };
     });
-    const status = typeof res?.status === 'number' ? res.status : (res?.ok === false ? 500 : 200);
-    const httpOk = res?.ok !== undefined ? Boolean(res.ok) : (status >= 200 && status < 300);
-    let data = {};
-    if (typeof res?.json === 'function') data = await res.json().catch(() => ({}));
-    else if (typeof res?.text === 'function') { try { data = JSON.parse(await res.text()); } catch {} }
-    else if (res && typeof res.body === 'object') data = res.body;
+    const { status, httpOk, data } = await new Promise((resolve, reject) => {
+      const toId = setTimeout(() => { try { ac?.abort(); } catch {} reject(new Error('timeout')); }, opts.timeoutMs || 10000);
+      reqP.then(v => { clearTimeout(toId); resolve(v); }, e => { clearTimeout(toId); reject(e); });
+    });
     if (status === 401) { needsAuth = true; render(); throw new Error('unauthorized'); }
     needsAuth = false;
     if (!httpOk || status >= 400) throw new Error(data?.error || 'http-' + status);
@@ -119,11 +123,13 @@
     if (elS) elS.textContent = saveNote;
   };
 
+  const patchKeys = p => Object.entries(p || {}).flatMap(([k, v]) => (k === 'notifications' && v && typeof v === 'object' ? Object.keys(v).map(n => `notifications.${n}`) : [k]));
   async function refreshState() {
     const seq = cfgMutationSeq;
     try {
       const next = await apiFetch('/api/state');
       if (next && typeof next === 'object') {
+        if (next.config) confirmedCfg = { ...next.config };
         if (cfgMutationSeq !== seq) next.config = state.config;
         else {
           if (inFlightPatch) next.config = mergeCfg(next.config, inFlightPatch);
@@ -159,6 +165,7 @@
   async function flushSaves() {
     if (saveInFlight) return;
     saveInFlight = true;
+    let hadFail = false;
     try {
       while (!saveTimer && pendingPatch && Object.keys(pendingPatch).length) {
         const body = pendingPatch;
@@ -169,10 +176,15 @@
           const res = await apiFetch('/api/config', { method: 'POST', body });
           if (!res || res.ok === false) throw new Error(res?.error || 'save-failed');
           inFlightPatch = null;
-          if (res.config) state.config = pendingPatch ? mergeCfg(res.config, pendingPatch) : res.config;
-          if (!pendingPatch && !saveTimer && cfgMutationSeq === seq) setSaveNote(t('saved'));
+          for (const k of patchKeys(body)) failedKeys.delete(k);
+          confirmedCfg = res.config ? { ...res.config } : mergeCfg(confirmedCfg, body);
+          state.config = pendingPatch ? mergeCfg(confirmedCfg, pendingPatch) : { ...confirmedCfg };
+          if (!pendingPatch && !saveTimer && cfgMutationSeq === seq) setSaveNote(failedKeys.size ? t('saveErr') : t('saved'));
         } catch {
           inFlightPatch = null;
+          hadFail = true;
+          for (const k of patchKeys(body)) failedKeys.add(k);
+          state.config = pendingPatch ? mergeCfg(confirmedCfg, pendingPatch) : { ...confirmedCfg };
           setSaveNote(t('saveErr'));
           if (!pendingPatch || saveTimer) break;
         }
@@ -180,7 +192,7 @@
     } finally {
       saveInFlight = false;
       if (pendingPatch && !saveTimer) void flushSaves();
-      else if (!pendingPatch && !saveTimer && !cfgEl.contains(document.activeElement)) render();
+      else if (!pendingPatch && !saveTimer && (hadFail || !cfgEl.contains(document.activeElement))) render(hadFail);
     }
   }
 

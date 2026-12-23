@@ -2,7 +2,7 @@
 
 [English](./README.en.md) | [架构设计](./docs/ARCHITECTURE.md) | [安全与隐私说明](./SECURITY.md) | [更新日志](./CHANGELOG.md)
 
-面向 Antigravity 2.0（`>= 2.38.0`，可独立运行亦可与 `agy-powertools`、`agy-transcript-search` 协同工作）的零依赖、全栈式自动上下文压缩与防丢恢复伴生插件：
+面向 Antigravity 2.0（`>= 2.38.0`，可独立运行亦可与 `agy-powertools`、`agy-context` 协同工作）的零依赖、全栈式自动上下文压缩与防丢恢复伴生插件：
 
 - **SSOT 单一真相源遥测**：直接通过 Antigravity Language Server Connect-RPC（`GetAllCascadeTrajectories` / 增量 `GetCascadeTrajectoryGeneratorMetadata` / `GetCascadeTrajectorySteps`）与只读 `node:sqlite` + 内置 Protobuf 解码（`conversations/<id>.db`）实时读取真实 Token 用量、上下文上限与运行状态，不再依赖高开销 React Fiber 猜测。
 - **Idle-Safepoint 空闲安全点自动压缩（默认 `idle-auto`）**：在活跃对话从 `RUNNING` 正常切换回 `IDLE` 且跨过阈值时，展示 15 秒可打断/可延续的可见倒计时（输入即自动 `snooze`），在无损空闲窗口自动完成 `/compact`；当同会话连续压缩达到 `2` 次时自动降级为 Handoff 交接建议，防止上下文持续稀释。
@@ -74,7 +74,7 @@ Release 压缩包已预打包为纯净运行时目录（不含 `scripts/` 与 `t
 ```bash
 sha256sum -c SHA256SUMS.txt
 mkdir -p ~/.gemini/config/plugins
-tar -xzf agy-auto-compact-v2.0.0.tar.gz -C ~/.gemini/config/plugins/
+tar -xzf agy-auto-compact-v2.0.1.tar.gz -C ~/.gemini/config/plugins/
 agy plugin enable agy-auto-compact
 ```
 

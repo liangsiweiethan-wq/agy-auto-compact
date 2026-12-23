@@ -6,7 +6,7 @@ export const LEGACY_PLUGIN_IDS = Object.freeze([
 export const CSS_PREFIX = 'agy-ac-';
 export const GLOBAL_KEY = '__agyAutoCompact';
 export const BRIDGE_BINDING = '__agyAutoCompactBridge';
-export const VERSION = '2.0.0';
+export const VERSION = '2.0.1';
 
 export const COMPACT_COMMAND = '/compact';
 export const COMPACT_PASTE_TEXT = '[/compact](slashCommand;compact)';
